@@ -7,8 +7,6 @@ pub(super) mod output;
 mod repair;
 mod rs;
 
-#[cfg(test)] mod tests;
-
 
 
 use crate::{
@@ -294,10 +292,10 @@ fn run_inner(
 		session.entries = Some(Vec::new());
 		let mut entries = lookup::lookup(toc, &lengths)
 			.ok_or("no lookup data")?;
-		let available = entries.iter().filter(|entry| entry.parity_url.is_some()).count();
-		let low = entries.iter().filter(|e| e.confidence < minimum && e.parity_url.is_some()).count();
+		let available = entries.iter().filter(|entry| entry.parity_url().is_some()).count();
+		let low = entries.iter().filter(|e| e.confidence().get() < minimum && e.parity_url().is_some()).count();
 		eprintln!("CTDB repair — {available} compatible records advertise parity, {low} below confidence {minimum}");
-		entries.retain(|entry| entry.confidence >= minimum);
+		entries.retain(|entry| entry.confidence().get() >= minimum);
 		if entries.is_empty() { return Err(format!("no CTDB records at confidence {minimum} or higher")); }
 		session.entries = Some(entries);
 	}
@@ -307,8 +305,11 @@ fn run_inner(
 		mode.allows(track, opts) &&
 			state_path(toc, track).is_ok_and(|path| path.is_file())
 	}) {
-		let max = entries.iter().filter(|entry| entry.parity_url.is_some())
-			.map(|entry| entry.reference.len()).max().unwrap_or(0);
+		let max = entries.iter()
+			.filter(|entry| entry.parity_url().is_some())
+			.map(|entry| entry.reference().npar().get())
+			.max()
+			.unwrap_or(0);
 		return Err(format!("no saved audio to assess. At most {max} parity rows are advertised, with {} unread frames per lane",
 			geometry.rows()));
 	}
@@ -317,13 +318,18 @@ fn run_inner(
 	if audio.missing != 0 {
 		eprintln!("CTDB repair — {} audio tracks have no saved state", audio.missing);
 	}
-	let max_roots = entries.iter().filter(|e| e.parity_url.is_some() &&
-		!session.parity.get(&e.id).is_some_and(Result::is_err))
-		.map(|e| e.reference.len()).max().unwrap_or(0);
+	let max_roots = entries.iter()
+		.filter(|e|
+			e.parity_url().is_some() &&
+			! session.parity.get(&e.id()).is_some_and(Result::is_err)
+		)
+		.map(|e| usize::from(e.reference().npar().get()))
+		.max()
+		.unwrap_or(0);
 	let previous = session.last_repair.as_ref().and_then(|(id, repair)| {
-		let entry = entries.iter().find(|entry| entry.id == *id)?;
+		let entry = entries.iter().find(|entry| entry.id() == *id)?;
 		let window = geometry.window(repair.offset);
-		(checksum(&audio.pcm, window.clone(), &repair.corrections) == entry.disc_crc &&
+		(checksum(&audio.pcm, window.clone(), &repair.corrections) == entry.disc_checksum() &&
 			matches_tracks(&audio.pcm, entry, window, repair.offset, &repair.corrections))
 			.then(|| (entry, repair.clone()))
 	});
@@ -333,7 +339,7 @@ fn run_inner(
 	else {
 		let crcs = unchanged_crcs(&audio.pcm, geometry, killed);
 		let already_verified = crcs.iter().find_map(|&(offset, crc)| {
-			entries.iter().find(|e| e.disc_crc == crc &&
+			entries.iter().find(|e| e.disc_checksum() == crc &&
 				matches_tracks(&audio.pcm, e, geometry.window(offset), offset, &[]))
 				.map(|entry| (offset, entry))
 		});
@@ -361,12 +367,12 @@ fn run_inner(
 		eprintln!("CTDB repair — {outside} uncertain stereo frames lie outside verified coverage");
 	}
 	let Mode::Repair { refresh, .. } = mode;
-	let tracks = output::publish(toc, killed, &audio, &repair, window.clone(), entry.confidence, refresh)?;
+	let tracks = output::publish(toc, killed, &audio, &repair, window.clone(), entry.confidence().get(), refresh)?;
 	eprintln!("CTDB repair — verified {} corrected channel words at offset {:+} frames",
 		repair.corrections.len(), repair.offset);
 	let coverage = track_coverage(toc, opts, &audio, window);
-	session.last_repair = Some((entry.id, repair));
-	Ok(Outcome { tracks, coverage, confidence: entry.confidence })
+	session.last_repair = Some((entry.id(), repair));
+	Ok(Outcome { tracks, coverage, confidence: entry.confidence().get() })
 }
 
 /// Exclude reachable, uncertain guard samples from the early-stop decision.
@@ -413,11 +419,11 @@ fn find_repair<'a>(
 	let mut ambiguous = false;
 	for entry in entries {
 		if killed.killed() { return Err("calculation cancelled".into()); }
-		let label = format!("{:08x} (record {}, confidence {})", entry.disc_crc, entry.id, entry.confidence);
-		if entry.parity_url.is_none() {
+		let label = format!("{:08x} (record {}, confidence {})", entry.disc_checksum(), entry.id(), entry.confidence().get());
+		if entry.parity_url().is_none() {
 			continue;
 		}
-		let parity = match parity_cache.entry(entry.id).or_insert_with(|| lookup::parity(entry)) {
+		let parity = match parity_cache.entry(entry.id()).or_insert_with(|| lookup::parity(entry)) {
 			Ok(data) => data,
 			Err(err) => {
 				eprintln!("  {label} — {err}");

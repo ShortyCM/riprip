@@ -322,7 +322,7 @@ impl<'a, const S: u16> Snapshot<'a, S> {
 				// when more than one pressing alignment can explain it.
 				if verified.as_ref().is_some_and(|repair| repair.corrections == corrections) { break; }
 				reason = Rejection::Checksum;
-				if checksum(self.pcm, window.clone(), &corrections) == entry.disc_crc &&
+				if checksum(self.pcm, window.clone(), &corrections) == entry.disc_checksum() &&
 					matches_tracks(self.pcm, entry, window.clone(), offset, &corrections)
 				{
 					if corrections.is_empty() { return Ok(Repair { offset, corrections }); }
@@ -452,7 +452,7 @@ pub(super) fn matches_tracks(
 	offset: isize,
 	corrections: &[(usize, u16)],
 ) -> bool {
-	entry.checks.iter().all(|(track, expected)| {
+	entry.checks().iter().all(|(track, expected)| {
 		let start = if track.start == 0 { Some(window.start) }
 		else { track.start.checked_add_signed(offset) };
 		let end = if track.end == pcm.len() / 2 { Some(window.end) }
