@@ -12,13 +12,15 @@ use cdtoc::{
 	CtdbLookup,
 	Toc,
 };
-use std::ops::Range;
-use super::STRIDE;
+use std::{
+	num::NonZeroU16,
+	ops::Range,
+};
 
 
 
 /// Number of interleaved 16-bit words per stride.
-const LANES: usize = STRIDE * 2;
+const LANES: NonZeroU16 = NonZeroU16::new(super::STRIDE.get() * 2).unwrap();
 
 
 
@@ -61,7 +63,6 @@ fn parse(bytes: &[u8], toc: &Toc, lengths: &[usize]) -> Option<Vec<Entry>> {
 	let mut entries = Vec::new();
 	for record in lookup.entries() {
 		let settings = record.parity_settings();
-		if usize::from(settings.stride().get()) != STRIDE { continue; }
 
 		let mut checks = Vec::with_capacity(lengths.len());
 		// In this lookup format zero is also used for an unavailable track CRC.
@@ -76,7 +77,7 @@ fn parse(bytes: &[u8], toc: &Toc, lengths: &[usize]) -> Option<Vec<Entry>> {
 		entries.push(Entry {
 			id: record.id(),
 			confidence: record.confidence().get(),
-			disc_crc: record.album_checksum(),
+			disc_crc: record.disc_checksum(),
 			checks,
 			reference: settings.syndrome().to_vec(),
 			parity_url,
@@ -96,16 +97,16 @@ pub(super) fn parity(entry: &Entry) -> Result<Vec<u16>, String> {
 		.and_then(|dst| fetch(&dst, Some(url)))
 		.ok_or("unable to fetech parity.")?;
 
-	let size = entry.reference.len() * LANES * 2;
+	let size = entry.reference.len() * usize::from(LANES.get()) * 2;
 	if bytes.len() != size {
 		return Err("CTDB parity data size is incorrect.".into());
 	}
-	let stride_bytes = LANES * 2;
+	let stride_bytes = usize::from(LANES.get()) * 2;
 	if bytes.is_empty() || !bytes.len().is_multiple_of(stride_bytes) {
 		return Err("CTDB parity does not contain complete syndrome rows".into());
 	}
 	let data = words(&bytes);
-	if !entry.reference.iter().zip(data.iter().step_by(LANES)).all(|(a, b)| a == b) {
+	if !entry.reference.iter().zip(data.iter().step_by(usize::from(LANES.get()))).all(|(a, b)| a == b) {
 		return Err("CTDB parity disagrees with the lookup syndrome".into());
 	}
 	Ok(data)

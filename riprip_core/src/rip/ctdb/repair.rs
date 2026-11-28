@@ -44,13 +44,12 @@ pub(super) enum Quality {
 
 
 
-#[expect(clippy::cast_possible_truncation, reason = "False positive.")]
 #[derive(Clone, Copy)]
 /// # Repair Geometry.
 ///
 /// This struct holds the interval that CTDB covers and its shortened RS
 /// dimensions.
-pub(super) struct Geometry<const S: u16 = { super::STRIDE as u16 }> {
+pub(super) struct Geometry<const S: u16 = { super::STRIDE.get() }> {
 	/// # Number of Complete Protected Rows.
 	rows: NonZeroU16,
 }
@@ -235,11 +234,10 @@ impl LaneHints {
 
 
 
-#[expect(clippy::cast_possible_truncation, reason = "False positive.")]
 /// # Repair State Snapshot.
 ///
 /// The reusable, unshifted syndromes and quality distribution of one snapshot.
-pub(super) struct Snapshot<'a, const S: u16 = { super::STRIDE as u16 }> {
+pub(super) struct Snapshot<'a, const S: u16 = { super::STRIDE.get() }> {
 	/// Image dimensions and protected window.
 	geometry: Geometry<S>,
 

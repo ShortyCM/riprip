@@ -35,6 +35,7 @@ use repair::{
 	unchanged_crcs,
 };
 use std::{
+	num::NonZeroU16,
 	collections::BTreeMap,
 	ops::Range,
 };
@@ -42,8 +43,10 @@ use super::verify_track;
 
 
 
-/// The standard CTDB stride in stereo frames.
-const STRIDE: usize = 10 * SAMPLES_PER_SECTOR as usize;
+/// # CTDB Stride in Stereo Frames.
+///
+/// Ten sectors worth of stereo samples, i.e. `5880`.
+const STRIDE:  NonZeroU16 = cdtoc::CtdbParitySettings::STRIDE;
 
 
 
@@ -182,7 +185,7 @@ impl Audio {
 		let mut missing = 0;
 		let mut overlaps = Vec::new();
 		let rereads = opts.rereads();
-		let trim_end = STRIDE + frames % STRIDE;
+		let trim_end = usize::from(STRIDE.get()) + frames % usize::from(STRIDE.get());
 		let min_conf = opts.confidence();
 
 		for (idx, (track, &len)) in toc.audio_tracks().zip(lengths).enumerate() {
@@ -217,8 +220,8 @@ impl Audio {
 				let in_ar =
 					(idx != 0 || at >= ar_margin) &&
 					(idx + 1 != lengths.len() || at + ar_margin < len);
-				let ctdb_left = if idx == 0 { STRIDE * 2 } else { STRIDE };
-				let ctdb_right = if idx + 1 == lengths.len() { trim_end + STRIDE } else { STRIDE };
+				let ctdb_left = if idx == 0 { usize::from(STRIDE.get()) * 2 } else { usize::from(STRIDE.get()) };
+				let ctdb_right = if idx + 1 == lengths.len() { trim_end + usize::from(STRIDE.get()) } else { usize::from(STRIDE.get()) };
 				let in_ctdb = at >= ctdb_left && at + ctdb_right < len;
 				quality.push(
 					if (trusted_ar && in_ar) || (trusted_ctdb && in_ctdb) { Quality::Trusted }
@@ -252,8 +255,8 @@ impl Audio {
 			// Keep alternate reads inside the region every supported
 			// alignment can verify before exporting the reconstructed copy.
 			if
-				frame >= 2 * STRIDE &&
-				frame + trim_end + STRIDE < frames &&
+				frame >= 2 * usize::from(STRIDE.get()) &&
+				frame + trim_end + usize::from(STRIDE.get()) < frames &&
 				quality[frame] == Quality::Erasure &&
 				candidates.iter().all(|&(_, x)| x == bytes)
 			{
