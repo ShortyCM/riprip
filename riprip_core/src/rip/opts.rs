@@ -2,6 +2,7 @@
 # Rip Rip Hooray: Ripping Options
 */
 
+use cdtoc::TrackNumSet;
 use crate::{
 	CD_DATA_SIZE,
 	ReadOffset,
@@ -80,7 +81,7 @@ const REREADS_REL_MAX: u8 = 10;
 ///     .with_track(15);
 ///
 /// assert_eq!(opts.passes(), 3);
-/// assert_eq!(opts.tracks().collect::<Vec<u8>>(), &[2, 3, 15]);
+/// assert_eq!(opts.tracks().iter().collect::<Vec<u8>>(), &[2, 3, 15]);
 /// ```
 pub struct RipOptions {
 	/// # Read Offset.
@@ -102,7 +103,7 @@ pub struct RipOptions {
 	flags: u8,
 
 	/// # Tracks.
-	tracks: u128,
+	tracks: TrackNumSet,
 }
 
 impl Default for RipOptions {
@@ -114,7 +115,7 @@ impl Default for RipOptions {
 			rereads: (2, 2),
 			passes: 1,
 			flags: FLAG_DEFAULT,
-			tracks: 0,
+			tracks: TrackNumSet::new(),
 		}
 	}
 }
@@ -407,7 +408,7 @@ impl RipOptions {
 	///
 	/// Add a given track number to the to-rip list.
 	pub const fn with_track(self, track: u8) -> Self {
-		let tracks = self.tracks | track_idx_to_bits(track);
+		let tracks = self.tracks.with(track);
 		Self {
 			tracks,
 			..self
@@ -419,14 +420,10 @@ impl RipOptions {
 	///
 	/// Remove a given track number from the to-rip list.
 	pub const fn without_track(self, track: u8) -> Self {
-		let flag = track_idx_to_bits(track);
-		if flag == 0 { self }
-		else {
-			let tracks = self.tracks & ! flag;
-			Self {
-				tracks,
-				..self
-			}
+		let tracks = self.tracks.without(track);
+		Self {
+			tracks,
+			..self
 		}
 	}
 
@@ -485,7 +482,7 @@ impl RipOptions {
 
 	#[must_use]
 	/// # Has Any Tracks?
-	pub const fn has_tracks(&self) -> bool { self.tracks != 0 }
+	pub const fn has_tracks(&self) -> bool { ! self.tracks.is_empty() }
 
 	#[must_use]
 	/// # Read Offset.
@@ -502,68 +499,21 @@ impl RipOptions {
 	#[must_use]
 	/// # Tracks.
 	///
-	/// Return an iterator over the included track indices.
-	pub const fn tracks(&self) -> RipOptionsTracks {
-		RipOptionsTracks {
-			set: self.tracks,
-			pos: 0,
-		}
-	}
+	/// Return the tracks being ripped.
+	pub const fn tracks(&self) -> TrackNumSet { self.tracks }
 
 	#[must_use]
-	/// # Tracks.
+	/// # Track Range Iterator.
 	///
 	/// Return an iterator over the included track indices, collapsed into
 	/// inclusive ranges.
 	pub const fn tracks_rng(&self) -> RipOptionsTracksRng {
 		RipOptionsTracksRng {
-			set: self.tracks,
+			set: self.tracks.to_bits(),
 			pos: 0,
 		}
 	}
 }
-
-
-
-#[derive(Debug, Clone)]
-/// # Rip Option Tracks.
-///
-/// This iterator converts the `u128` monster flag back into individual `u8`
-/// track indexes.
-pub struct RipOptionsTracks {
-	/// # Tracks.
-	set: u128,
-
-	/// # Current Index.
-	pos: u8,
-}
-
-impl Iterator for RipOptionsTracks {
-	type Item = u8;
-
-	fn next(&mut self) -> Option<Self::Item> {
-		while self.pos <= TrackRange::MAX {
-			let idx = self.pos;
-			self.pos += 1;
-			if 0 != self.set & track_idx_to_bits(idx) {
-				return Some(idx);
-			}
-		}
-		None
-	}
-
-	/// # Size Hint.
-	///
-	/// There will never be more than 100 tracks (including #0).
-	fn size_hint(&self) -> (usize, Option<usize>) {
-		let max = TrackRange::new(self.pos, TrackRange::MAX)
-			.map_or(0, TrackRange::len);
-
-		(0, Some(usize::from(max)))
-	}
-}
-
-impl std::iter::FusedIterator for RipOptionsTracks {}
 
 
 
@@ -756,7 +706,7 @@ mod test {
 		assert!(opts.has_tracks(), "The track list should not be empty!");
 
 		// Pull them back.
-		let tracks = opts.tracks().collect::<Vec<u8>>();
+		let tracks = opts.tracks().iter().collect::<Vec<u8>>();
 		assert_eq!(tracks.len(), 100, "Expected 100 tracks.");
 
 		// Make sure everything is where we expect it to be.
@@ -769,7 +719,7 @@ mod test {
 		opts = RipOptions::default();
 		assert!(! opts.has_tracks(), "The track list should be empty!");
 		for idx in expected { opts = opts.with_track(idx); }
-		let real = opts.tracks().collect::<Vec<u8>>();
+		let real = opts.tracks().iter().collect::<Vec<u8>>();
 		assert_eq!(real.len(), expected.len(), "Expected {} tracks.", expected.len());
 		for (real, expected) in real.into_iter().zip(expected) {
 			assert_eq!(real, expected, "Options track mismatch: {real} instead of {expected}.");
@@ -778,7 +728,7 @@ mod test {
 		// Remove 0.
 		opts = opts.without_track(0);
 		let expected = [5, 15];
-		let real = opts.tracks().collect::<Vec<u8>>();
+		let real = opts.tracks().iter().collect::<Vec<u8>>();
 		assert_eq!(real.len(), expected.len(), "Expected {} tracks.", expected.len());
 		for (real, expected) in real.into_iter().zip(expected) {
 			assert_eq!(real, expected, "Options track mismatch: {real} instead of {expected}.");

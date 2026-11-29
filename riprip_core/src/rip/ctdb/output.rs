@@ -7,6 +7,7 @@ Install verified PCM at the normal WAV paths and recognize it on resume.
 use cdtoc::{
 	Toc,
 	Track,
+	TrackNumSet,
 };
 use crate::{
 	cache_path,
@@ -68,7 +69,7 @@ pub(super) fn publish(
 	repair: &Repair,
 	window: Range<usize>,
 	confidence: u16,
-	refresh: &[u8],
+	refresh: TrackNumSet,
 ) -> Option<SavedRips> {
 	fn tmpdir(toc: &Toc) -> Option<TempDir> {
 		let first = toc.audio_tracks().next()?;
@@ -97,7 +98,7 @@ pub(super) fn publish(
 		let changed =
 			patches.peek().is_some_and(|&&(at, _)| at < end * 2) ||
 			audio.overlap_changes.get(audio.overlap_changes.partition_point(|&at| at < start))
-				.is_some_and(|&at| at < end) || refresh.contains(&track.number());
+				.is_some_and(|&at| at < end) || refresh.contains(track.number());
 		let covered = start.max(window.start)..end.min(window.end);
 		if covered.is_empty() { continue; }
 		if

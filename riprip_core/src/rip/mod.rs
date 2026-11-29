@@ -16,6 +16,7 @@ pub(super) mod sample;
 use cdtoc::{
 	Toc,
 	Track,
+	TrackNumSet,
 };
 use crate::{
 	CddaDriver,
@@ -114,6 +115,7 @@ impl<'a> Ripper<'a> {
 		let toc = disc.toc();
 		let padding = u32::from(SECTOR_OVERREAD) * 2 - u32::from(opts.offset().sectors_abs());
 		let tracks = opts.tracks()
+			.iter()
 			.map(|idx| RipEntry::new(toc, idx, padding).map(|e| (idx, e)))
 			.collect::<Result<BTreeMap<u8, RipEntry>, RipRipError>>()?;
 		if tracks.is_empty() { return Err(RipRipError::Noop); }
@@ -351,19 +353,21 @@ impl Ripper<'_> {
 		progress: &Progless,
 		killed: KillSwitch,
 	) {
-		let unavailable: Vec<_> = self.tracks.values()
+		let unavailable: TrackNumSet = self.tracks.values()
 			.filter_map(|entry|
-				(! entry.state_saved.unwrap_or(resume))
-					.then_some(entry.track.number())
+				if entry.state_saved.unwrap_or(resume) { None }
+				else { Some(entry.track.number()) }
 			)
-			.collect();
+			.collect::<TrackNumSet>();
 
-		let refresh: Vec<_> = self.tracks.values()
+		let refresh = self.tracks.values()
 			.filter_map(|entry|
-				(entry.pass_saved && entry.ctdb_coverage.is_some())
-					.then_some(entry.track.number())
+				if entry.pass_saved && entry.ctdb_coverage.is_some() {
+					Some(entry.track.number())
+				}
+				else { None }
 			)
-			.collect();
+			.collect::<TrackNumSet>();
 
 		let toc = self.disc.toc();
 		progress.set_title(Some(Msg::new(("Verifying", AnsiColor::Misc199), "Checking CTDB repair…")));
@@ -372,7 +376,7 @@ impl Ripper<'_> {
 			toc,
 			&self.opts.with_resume(resume),
 			killed,
-			ctdb::Mode::Repair { unavailable: &unavailable, refresh: &refresh },
+			ctdb::RepairState::new(unavailable, refresh),
 		);
 
 		let passes_left = u32::from(self.opts.passes() - pass);

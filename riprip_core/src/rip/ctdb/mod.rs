@@ -22,6 +22,7 @@ use crate::{
 use cdtoc::{
 	Toc,
 	Track,
+	TrackNumSet,
 };
 use dactyl::traits::NiceInflection;
 use lookup::Entry;
@@ -52,25 +53,30 @@ const STRIDE:  NonZeroU16 = cdtoc::CtdbParitySettings::STRIDE;
 
 
 #[derive(Clone, Copy)]
-/// The caller's authorization to install verified repairs.
-pub(super) enum Mode<'a> {
-	/// Publish verified results, excluding stale states from this rip.
-	Repair {
-		/// Selected tracks with unavailable or stale state files.
-		unavailable: &'a [u8],
-		/// Tracks whose outside-window drive observations changed.
-		refresh: &'a [u8],
-	},
+/// # Repair State.
+pub(super) struct RepairState {
+	/// # Tracks w/o State Files.
+	unavailable: TrackNumSet,
+
+	/// # Changed Tracks.
+	refresh: TrackNumSet,
 }
 
-impl Mode<'_> {
-	/// Choose sources consistent with the normal rip's resume setting.
-	fn allows(self, track: Track, opts: &RipOptions) -> bool {
-		match self {
-			Self::Repair { unavailable, .. } =>
-				! unavailable.contains(&track.number()) &&
-				(opts.resume() || opts.tracks().any(|n| n == track.number())),
-		}
+impl RepairState {
+	#[must_use]
+	/// # New Instance.
+	pub(super) const fn new(unavailable: TrackNumSet, refresh: TrackNumSet) -> Self {
+		Self { unavailable, refresh }
+	}
+
+	#[must_use]
+	/// # Try to Repair Track?
+	///
+	/// Returns `true` if the track state is available and we're either
+	/// resuming a rip or including this track specifically.
+	const fn allows(&self, track: Track, opts: &RipOptions) -> bool {
+		! self.unavailable.contains(track.number()) &&
+		(opts.resume() || opts.tracks().contains(track.number()))
 	}
 }
 
@@ -203,7 +209,7 @@ impl Session {
 		toc: &Toc,
 		opts: &RipOptions,
 		killed: KillSwitch,
-		mode: Mode<'_>,
+		mode: RepairState,
 	) -> Outcome {
 		if killed.killed() { return Outcome::default(); }
 		run_inner(self, toc, opts, killed, mode).unwrap_or_default()
@@ -241,7 +247,7 @@ impl Audio {
 		toc: &Toc,
 		opts: &RipOptions,
 		lengths: &[usize],
-		mode: Mode<'_>,
+		mode: RepairState,
 		killed: KillSwitch,
 	) -> Option<Self> {
 		let frames = lengths.iter().sum();
@@ -374,7 +380,7 @@ fn run_inner(
 	toc: &Toc,
 	opts: &RipOptions,
 	killed: KillSwitch,
-	mode: Mode<'_>,
+	mode: RepairState,
 ) -> Option<Outcome> {
 	let lengths: Vec<usize> = toc.audio_tracks()
 		.map(|track| track.duration().samples() as usize)
@@ -457,7 +463,6 @@ fn run_inner(
 		);
 	}
 
-	let Mode::Repair { refresh, .. } = mode;
 	let tracks = output::publish(
 		toc,
 		killed,
@@ -465,7 +470,7 @@ fn run_inner(
 		&repair,
 		window.clone(),
 		entry.confidence().get(),
-		refresh,
+		mode.refresh,
 	)?;
 
 	log!(
