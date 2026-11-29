@@ -145,6 +145,38 @@ impl RipState {
 		Ok(out)
 	}
 
+	/// # From Repaired Wave.
+	///
+	/// Load the state, replacing its samples with those from an allegedly
+	/// repaired wave export.
+	pub(crate) fn from_repair(toc: &Toc, track: Track, opts: &RipOptions)
+	-> Option<Self> {
+		let mut state = Self::new(
+			toc,
+			track,
+			&opts.with_resume(true).with_reset(false),
+		).ok()?;
+
+		// Load and parse the wave.
+		let dst = track_path(toc, track).ok()?;
+		let wav = std::fs::read(&dst).ok()?;
+		let (wav_slice, rem) = wav.get(WAVE_HEADER.len()..)?.as_chunks::<{BYTES_PER_SAMPLE as usize}>();
+		if ! rem.is_empty() { return None; }
+
+		// Tease out the corresponding slice in state.
+		let rng = state.inner_index_track_rng();
+		let state_slice = state.data.get_mut(rng)?;
+		if state_slice.len() != wav_slice.len() { return None; }
+
+		// Replace the samples.
+		for (old, new) in state_slice.iter_mut().zip(wav_slice) {
+			old.update_repair(*new);
+		}
+
+		// Return it!
+		Some(state)
+	}
+
 	/// # Replace (Track).
 	///
 	/// Same as `RipState::new`, but re-use the existing instance's allocations

@@ -94,9 +94,6 @@ pub(crate) struct Ripper<'a> {
 
 	/// # Number of passes actually started.
 	passes_run: u8,
-
-	/// Verified WAVs produced for tracks outside the requested physical reads.
-	repaired: SavedRips,
 }
 
 impl<'a> Ripper<'a> {
@@ -137,7 +134,6 @@ impl<'a> Ripper<'a> {
 			tracks,
 			total,
 			passes_run: 0,
-			repaired: SavedRips::new(),
 		})
 	}
 
@@ -189,6 +185,7 @@ impl<'a> Ripper<'a> {
 		// Before we run through the passes, let's set up the initial quality,
 		// etc. But only if we're resuming.
 		if self.opts.resume() {
+			let mut verified = 0;
 			for entry in self.tracks.values_mut() {
 				if
 					! killed.killed() &&
@@ -198,6 +195,7 @@ impl<'a> Ripper<'a> {
 					if entry.preverify(&state, &self.opts)? {
 						let _res = share.progress.push_msg(happy_track_msg(entry.track));
 						progress.increment_n(entry.sectors * u32::from(self.opts.passes()));
+						verified += 1;
 					}
 				}
 
@@ -208,11 +206,13 @@ impl<'a> Ripper<'a> {
 			// during this pass if applicable.
 			self.opts = self.opts.with_reset(false);
 
-			// If all tracks have gone through at least one rip pass, but one
-			// or more aren't yet verified, try to repair them before moving
-			// on.
+			// If one or more of the to-rip tracks aren't already verified,
+			// and *all* tracks have had at least one previous rip pass, give
+			// CTDB repair a shot to see if we can moot or shrink the upcoming
+			// rip pass(es).
 			if
 				let Some(session) = &mut ctdb &&
+				verified < self.tracks.len() &&
 				toc.audio_tracks().all(|track| state_path(toc, track).is_ok_and(|path| path.is_file())) &&
 				! killed.killed()
 			{
@@ -344,7 +344,10 @@ impl<'a> Ripper<'a> {
 }
 
 impl Ripper<'_> {
-	/// Verify the current snapshot and drop future reads of verified audio.
+	/// # CTDB Repair.
+	///
+	/// Try to automatically repair any not-quite-right track rips, marking
+	/// them confirmed if successful.
 	fn try_ctdb(
 		&mut self,
 		session: &mut ctdb::Session,
@@ -381,12 +384,17 @@ impl Ripper<'_> {
 
 		let passes_left = u32::from(self.opts.passes() - pass);
 		for (&number, entry) in &mut self.tracks {
+			let was_confirmed = entry.quality.1.is_confirmed();
 			let was_skippable = entry.skippable();
+
+			// TODO: this is probably redundant?
 			if let Some((path, ar, ctdb)) = outcome.tracks.remove(&number) {
 				entry.dst = Some(path);
 				entry.ar = ar;
 				entry.ctdb = ctdb;
 			}
+
+			// Update coverage details.
 			if let Some(coverage) = outcome.coverage.remove(&number) {
 				entry.ctdb = Some(outcome.confidence);
 				if ! entry.quality.1.is_confirmed() {
@@ -397,14 +405,29 @@ impl Ripper<'_> {
 					entry.dst = crate::cache::track_path(toc, entry.track).ok();
 				}
 			}
-			if ! was_skippable && entry.skippable() {
+
+			// Re-re-reverify the (repaired) track, and if it is actually good,
+			// patch the state/entry accordingly to preserve the repair across
+			// re-rips.
+			if
+				! was_confirmed &&
+				entry.ctdb.is_some() &&
+				Some(true) == entry.verify_repair(toc, &self.opts)
+			{
+				let _res = progress.push_msg(happy_track_msg(entry.track));
+				log!(@info "Successfully repaired track {:02}!", entry.track.number());
+				progress.increment_n(passes_left * entry.sectors);
+			}
+
+			// TODO: this shouldn't be reachable, right?
+			else if ! was_skippable && entry.skippable() {
 				progress.increment_n(passes_left * entry.sectors);
 			}
 		}
-
-		self.repaired.extend(outcome.tracks);
 	}
+}
 
+impl Ripper<'_> {
 	/// # Summarize.
 	///
 	/// Print a colored bar, some numbers, and a status for the rip as a whole.
@@ -563,8 +586,7 @@ impl Ripper<'_> {
 	/// path and AccurateRip/CTDB match counts, indexed by track number.
 	pub(crate) fn finish(self) -> Option<SavedRips> {
 		let conf = self.opts.confidence();
-		let mut out = self.repaired;
-		out.extend(self.tracks.into_iter()
+		let out: SavedRips = self.tracks.into_iter()
 			.filter_map(|(k, v)| {
 				let dst = v.dst?;
 				let ar =
@@ -575,7 +597,7 @@ impl Ripper<'_> {
 					else { v.ctdb.filter(|&v1| u16::from(conf) <= v1) };
 				Some((k, (dst, ar, ctdb)))
 			})
-			);
+			.collect();
 
 		if out.is_empty() { None }
 		else { Some(out) }
@@ -903,6 +925,33 @@ impl RipEntry {
 		}
 
 		Ok(false)
+	}
+
+	/// # Verify Entry (Post-Repair).
+	///
+	/// This method loads a `RipState` populated with the (allegedly) repaired
+	/// audio data, replacing the original if the repaired samples verify
+	/// against the AccurateRip/CTDB checksums.
+	///
+	/// Like `Self::preverify` and `Self::verify`, the entry state is updated
+	/// accordingly, but unlike those methods, the track (WAV) is _not_
+	/// re-exported since the repair operation handles that.
+	fn verify_repair(&mut self, toc: &Toc, opts: &RipOptions)
+	-> Option<bool> {
+		let state = RipState::from_repair(toc, self.track, opts)?;
+
+		log!(@debug "Checking repair state for track {}.", self.track.number());
+
+		(self.ar, self.ctdb) = verify_track(self.track, &state);
+		if opts.confidence() <= max_confidence(self.ar, self.ctdb) {
+			let tmp = TrackQuality::new_confirmed(self.quality.1.total());
+			self.quality = (tmp, tmp);
+			let _res = state.save_state();
+			Some(true)
+		}
+		else {
+			Some(false)
+		}
 	}
 }
 
