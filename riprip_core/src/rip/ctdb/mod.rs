@@ -54,6 +54,8 @@ const STRIDE:  NonZeroU16 = cdtoc::CtdbParitySettings::STRIDE;
 
 #[derive(Clone, Copy)]
 /// # Repair State.
+///
+/// This struct holds two track lists for determining repair eligibility.
 pub(super) struct RepairState {
 	/// # Tracks w/o State Files.
 	unavailable: TrackNumSet,
@@ -83,23 +85,40 @@ impl RepairState {
 
 
 #[derive(Clone)]
-/// Confirmed coverage for one track, in drive-corrected disc coordinates.
+/// # Track Coverage Details.
+///
+/// This struct holds the (offset-corrected) confirmed coverage range for a
+/// single track.
 pub(super) struct Coverage {
-	/// Track samples reachable by the current drive.
+	/// # Accessible Track Range (samples).
 	track: Range<i32>,
 
-	/// The interval confirmed by CTDB.
+	/// # Interval Confirmed by CTDB.
 	verified: Range<i32>,
 
+	/// # Physical Reads Needed?
+	///
 	/// Reachable guard samples still needing physical evidence.
+	///
+	/// TODO: this probably needs to be removed and split into a separate PR
+	/// as the normal ripping behaviors don't consider this edge case when
+	/// confirming reads.
 	pub(super) needs_reads: bool,
 
-	/// Verified PCM and the remaining drive evidence.
+	/// # Approximate Repair Quality.
+	///
+	/// TODO: same as above, subsequent rip passes can moot this assessment.
 	pub(super) quality: super::TrackQuality,
 }
 
 impl Coverage {
-	/// Whether a sample belongs to this track and lies in a guard window.
+	/// # Guard Window Sample?
+	///
+	/// Returns `true` if the sample belongs to this track and lies in a guard
+	/// window.
+	///
+	/// TODO: same as `needs_reads` and `quality`, this should probably be
+	/// removed.
 	pub(super) fn needs_sample(&self, position: i32) -> bool {
 		self.track.contains(&position) && !self.verified.contains(&position)
 	}
@@ -110,6 +129,9 @@ impl Coverage {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 /// # Symbol Count.
+///
+/// This enum represents the two possible "npar" sizes supported by repair,
+/// plus a third used only for deconstructed unit tests.
 enum SymbolCount {
 	#[cfg(test)]
 	/// # Four.
@@ -124,16 +146,23 @@ enum SymbolCount {
 
 
 
-/// Publication and the work that can be skipped after the verification.
 #[derive(Default)]
+/// # Repair Outcome.
+///
+/// This struct represents the "result" of a repair pass.
+///
+/// TODO: this struct needs to be refactored.
 pub(super) struct Outcome {
-	/// WAVs installed from the verified snapshot.
+	/// # Saved/Repaired Tracks.
 	pub(super) tracks: SavedRips,
 
-	/// Sample coverage of the accepted snapshot.
+	/// # Sample Coverage Details.
 	pub(super) coverage: BTreeMap<u8, Coverage>,
 
-	/// Confidence of the accepted reference.
+	/// # Parity Confidence.
+	///
+	/// Note, this likely undercounts the actual CTDB confidence a given track
+	/// will score.
 	pub(super) confidence: u16,
 }
 
@@ -150,17 +179,26 @@ pub(super) struct Session {
 	/// # Max Roots.
 	///
 	/// The largest symbol count among the entries.
+	///
+	/// TODO: this should probably be just come from the current `Entry`.
 	max_roots: SymbolCount,
 
 	/// # Last Repair Details.
 	///
-	/// If only the guard windows were read, we'll want to recheck the correction.
+	/// If only the guard windows were read, we'll want to recheck the
+	/// correction.
 	last_repair: Option<(u64, Repair)>,
 }
 
 impl Session {
 	#[expect(clippy::option_if_let_else, reason = "Absolutely not. Haha.")]
 	/// # New Instance.
+	///
+	/// This method performs and parses a CTDB lookup and fetches the relevant
+	/// parity data, if any.
+	///
+	/// If repair is disabled, the lookup fails, or no parity records exist,
+	/// `None` is returned.
 	pub(super) fn new(toc: &Toc, opts: &RipOptions) -> Option<Self> {
 		// Skip completely if repair isn't in the cards.
 		if ! opts.ctdb_repair() { return None; }
@@ -203,6 +241,8 @@ impl Session {
 		}
 	}
 
+	/// # Attempt Repair.
+	///
 	/// Validate and publish the currently saved evidence, if possible.
 	pub(super) fn check(
 		&mut self,
@@ -229,12 +269,16 @@ impl Session {
 struct Audio {
 	/// Interleaved 16-bit left and right audio words.
 	pcm: Vec<u16>,
+
 	/// Recovery evidence for each stereo frame.
 	quality: Vec<Quality>,
+
 	/// Starts of the local tracks, followed by audio lead-out.
 	boundaries: Vec<usize>,
+
 	/// Audio tracks with no saved evidence.
 	missing: usize,
+
 	/// Positions restored using agreeing overreads from adjacent tracks.
 	overlap_changes: Vec<usize>,
 }
