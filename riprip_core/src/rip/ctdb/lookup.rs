@@ -7,9 +7,14 @@ use crate::{
 	CACHE_SCRATCH,
 	ctdb_lookup_path,
 	fetch,
+	macros::log,
+	RipOptions,
+	SAMPLES_PER_SECTOR,
 };
 use cdtoc::{
 	CtdbLookup,
+	CtdbLookupEntry,
+	CtdbParityData,
 	CtdbParitySettings,
 	Toc,
 };
@@ -17,11 +22,6 @@ use std::{
 	num::NonZeroU16,
 	ops::Range,
 };
-
-
-
-/// # Number of Interleaved 16-bit Words Per Stride.
-const LANES: NonZeroU16 = NonZeroU16::new(super::STRIDE.get() * 2).unwrap();
 
 
 
@@ -36,14 +36,69 @@ pub(super) struct Entry {
 	/// # Full Disc Checksum.
 	disc_checksum: u32,
 
-	/// # Track Ranges and Checksums.
+	/// # Track Sample Ranges and Checksums.
 	checks: Vec<(Range<usize>, u32)>,
 
 	/// # Parity Syndrome (First Channel Lane).
 	reference: CtdbParitySettings,
 
-	/// # Parity Data URL.
-	parity_url: Option<String>,
+	/// # Parity Data.
+	parity_data: CtdbParityData,
+}
+
+impl Entry {
+	/// # CTDB Lookup.
+	///
+	/// Fetch and parse the album record from the CUETools database, and tease
+	/// out and return the qualifying entries with their parity data, if any.
+	pub(super) fn lookup(toc: &Toc, opts: &RipOptions) -> Option<Vec<Self>> {
+		let lookup = fetch_lookup(toc)?;
+		let min_confidence = u16::from(opts.confidence());
+		let leadin = (toc.audio_leadin() as usize) * usize::from(SAMPLES_PER_SECTOR);
+		let mut entries: Vec<Self> = lookup.entries()
+			.iter()
+			.filter_map(|e| {
+				if e.has_parity_data() && e.confidence().get() < min_confidence {
+					log!(
+						@trace
+						"Skipping parity entry {}; confidence {} is less than minimum ({min_confidence}).",
+						e.id(),
+						e.confidence(),
+					);
+					return None;
+				}
+				let data = fetch_parity(e)?;
+				let checks = toc.audio_tracks()
+					.zip(e.track_checksums().iter().copied())
+					.filter_map(|(track, crc)|
+						// Zero is treated like "no checksum".
+						if crc == 0 {
+							std::hint::cold_path();
+							None
+						}
+						else {
+							let rng = track.sector_range();
+							let start = ((rng.start as usize) * usize::from(SAMPLES_PER_SECTOR)).checked_sub(leadin)?;
+							let end = ((rng.end as usize) & usize::from(SAMPLES_PER_SECTOR)).checked_sub(leadin)?;
+							Some((start..end, crc))
+						}
+					)
+					.collect();
+				Some(Self {
+					id: e.id(),
+					confidence: e.confidence(),
+					disc_checksum: e.disc_checksum(),
+					checks,
+					reference: e.parity_settings(),
+					parity_data: data,
+				})
+			})
+			.collect();
+
+		if entries.is_empty() { return None; }
+		entries.sort_by_key(|entry| std::cmp::Reverse(entry.confidence));
+		Some(entries)
+	}
 }
 
 impl Entry {
@@ -60,17 +115,14 @@ impl Entry {
 	pub(super) const fn disc_checksum(&self) -> u32 { self.disc_checksum }
 
 	#[must_use]
-	/// # Track Checksums.
+	/// # Track Sample Ranges and Checksums.
 	pub(super) const fn checks(&self) -> &[(Range<usize>, u32)] {
 		self.checks.as_slice()
 	}
 
 	#[must_use]
 	/// # Parity URL.
-	pub(super) const fn parity_url(&self) -> Option<&str> {
-		if let Some(v) = &self.parity_url { Some(v.as_str()) }
-		else { None }
-	}
+	pub(super) const fn parity_data(&self) -> &[u16] { self.parity_data.as_slice() }
 
 	#[must_use]
 	/// # Reference Syndrome.
@@ -79,74 +131,31 @@ impl Entry {
 
 
 
-/// Reuse the normal verifier's cached lookup. A read-only caller can use this
-/// path even when the rip cache has never been created.
-pub(super) fn lookup(toc: &Toc, lengths: &[usize]) -> Option<Vec<Entry>> {
+/// # Fetch/Parse Lookup.
+fn fetch_lookup(toc: &Toc) -> Option<CtdbLookup> {
 	let dst = ctdb_lookup_path(toc).ok()?;
 	let raw = fetch(&dst, Some(toc.ctdb_lookup_url()))?;
-	parse(&raw, toc, lengths)
+
+	let Ok(xml) = std::str::from_utf8(&raw) else {
+		std::hint::cold_path();
+		log!(@trace [raw] "Raw CTDB lookup contains invalid UTF-8.");
+		return None;
+	};
+	CtdbLookup::from_xml(xml, toc).ok()
 }
 
-/// Adapt cdtoc's compatible lookup records to the repair decoder's geometry.
-fn parse(bytes: &[u8], toc: &Toc, lengths: &[usize]) -> Option<Vec<Entry>> {
-	let xml = std::str::from_utf8(bytes).ok()?;
-	let lookup = CtdbLookup::from_xml(xml, toc).ok()?;
+/// # Fetch/Parse Parity Data.
+fn fetch_parity(entry: &CtdbLookupEntry) -> Option<CtdbParityData> {
+	let url = entry.parity_data_url()?;
+	let dst = cache_path(format!("{CACHE_SCRATCH}/ctdb-parity__{}.bin", entry.id())).ok()?;
+	let raw = fetch(&dst, Some(&url))?;
 
-	let mut entries = Vec::new();
-	for record in lookup.entries() {
-		let settings = record.parity_settings();
-
-		let mut checks = Vec::with_capacity(lengths.len());
-		// In this lookup format zero is also used for an unavailable track CRC.
-		let mut start = 0;
-		for (&len, &crc) in lengths.iter().zip(record.track_checksums()) {
-			let end = start + len;
-			if crc != 0 { checks.push((start..end, crc)); }
-			start = end;
-		}
-
-		let parity_url = record.parity_data_url();
-		entries.push(Entry {
-			id: record.id(),
-			confidence: record.confidence(),
-			disc_checksum: record.disc_checksum(),
-			checks,
-			reference: settings,
-			parity_url,
-		});
-	}
-
-	if entries.is_empty() { return None; }
-	entries.sort_by_key(|entry| std::cmp::Reverse(entry.confidence));
-	Some(entries)
-}
-
-/// Download the complete record, with rows of little-endian words per root.
-pub(super) fn parity(entry: &Entry) -> Result<Vec<u16>, String> {
-	let url = entry.parity_url().ok_or("no supported parity URL")?;
-	let bytes = cache_path(format!("{CACHE_SCRATCH}/ctdb-parity__{}.bin", entry.id()))
-		.ok()
-		.and_then(|dst| fetch(&dst, Some(url)))
-		.ok_or("unable to fetech parity.")?;
-
-	let size = usize::from(entry.reference().npar().get()) * usize::from(LANES.get()) * 2;
-	if bytes.len() != size {
-		return Err("CTDB parity data size is incorrect.".into());
-	}
-	let stride_bytes = usize::from(LANES.get()) * 2;
-	if bytes.is_empty() || !bytes.len().is_multiple_of(stride_bytes) {
-		return Err("CTDB parity does not contain complete syndrome rows".into());
-	}
-	let data = words(&bytes);
-	if ! entry.reference().syndrome().iter().zip(data.iter().step_by(usize::from(LANES.get()))).all(|(a, b)| a == b) {
-		return Err("CTDB parity disagrees with the lookup syndrome".into());
-	}
-	Ok(data)
-}
-
-/// Parse unsigned PCM field elements without depending on host byte order.
-fn words(bytes: &[u8]) -> Vec<u16> {
-	bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect()
+	let Some(data) = entry.parity_settings().parse_parity_data(&raw) else {
+		std::hint::cold_path();
+		log!(@trace [url, raw] "Unable to parse parity data.");
+		return None;
+	};
+	Some(data)
 }
 
 
@@ -177,17 +186,14 @@ mod tests {
 			unchanged_crcs,
 		},
 		rs::MAX_PARITY,
+		SymbolCount,
 	};
-
-
 
 	/// # Pseudo Killswitch Bool.
 	static ACTIVE: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| Arc::new(AtomicBool::new(false)));
 
 	/// # Samples Per Sector.
 	const SECTOR: usize = SAMPLES_PER_SECTOR as usize;
-
-
 
 	/// # Samples to Bytes.
 	fn bytes(pcm: &[u16]) -> Vec<u8> {
@@ -272,14 +278,12 @@ mod tests {
 				(split..pcm.len() / 2, crc(pcm, pivot..window.end)),
 			],
 			reference: CtdbParitySettings::Npar8([0_u16; 8]),
-			parity_url: None,
+			parity_data: CtdbParityData::Npar8(Box::from([0_u16; 94_080])),
 		}
 	}
 
 	/// # NonZero Root.
 	fn root_assert(root: u16) { assert_ne!(root, 0, "syndrome weight must be invertible"); }
-
-
 
 	#[test]
 	/// A whole-sector burst straddles a track boundary and one interleave wrap.
@@ -306,7 +310,13 @@ mod tests {
 				flags[frame] = Quality::Weak;
 			}
 			damaged[2 * (split + 127)] ^= 0x080d;
-			let snapshot = Snapshot::new(geometry, &damaged, &flags, 8, kill_switch())
+			let snapshot = Snapshot::new(
+				geometry,
+				&damaged,
+				&flags,
+				SymbolCount::Eight,
+				kill_switch(),
+			)
 				.expect("test snapshot");
 			let repair = snapshot.find(&entry, &parity, kill_switch())
 				.expect("verified reconstruction");
@@ -342,7 +352,7 @@ mod tests {
 				geometry,
 				&damaged,
 				&flags,
-				MAX_PARITY,
+				SymbolCount::Sixteen,
 				kill_switch(),
 			).expect("test snapshot");
 			let repair = snapshot.find(&entry, &parity, kill_switch());
@@ -374,14 +384,14 @@ mod tests {
 		flags[0] = Quality::Erasure;
 		flags[52] = Quality::Trusted;
 		let mut entry = record(&original, geometry, 0, 251);
-		let snapshot = Snapshot::new(geometry, &damaged, &flags, 8, kill_switch())
+		let snapshot = Snapshot::new(geometry, &damaged, &flags, SymbolCount::Eight, kill_switch())
 			.expect("test snapshot");
 		assert!(
 			snapshot.find(&entry, &parity, kill_switch()).is_err(),
 			"preserve verified PCM",
 		);
 		flags[52] = Quality::Erasure;
-		let snapshot = Snapshot::new(geometry, &damaged, &flags, 8, kill_switch())
+		let snapshot = Snapshot::new(geometry, &damaged, &flags, SymbolCount::Eight, kill_switch())
 			.expect("test snapshot");
 		entry.disc_checksum ^= 1;
 		assert_eq!(
@@ -429,7 +439,7 @@ mod tests {
 		damaged[lane_frame(1) * 2] ^= generator[1];
 		flags[lane_frame(2)] = Quality::Erasure;
 		flags[lane_frame(3)] = Quality::Erasure;
-		let snapshot = Snapshot::new(geometry, &damaged, &flags, 4, kill_switch()).unwrap();
+		let snapshot = Snapshot::new(geometry, &damaged, &flags, SymbolCount::Four, kill_switch()).unwrap();
 		let repair = snapshot.find(&entry, &parity, kill_switch())
 			.expect("CRC selects the actual repair");
 		for (at, delta) in repair.corrections { damaged[at] ^= delta; }
@@ -501,47 +511,12 @@ mod tests {
 		let quality = vec![Quality::Likely; 260];
 		let entry = record(&original, geometry, 0, 130);
 		let parity = reference(&original, geometry, 0, 4);
-		let snapshot = Snapshot::new(geometry, &damaged, &quality, 4, kill_switch())
+		let snapshot = Snapshot::new(geometry, &damaged, &quality, SymbolCount::Four, kill_switch())
 			.expect("test snapshot");
 		assert_eq!(
 			snapshot.find(&entry, &parity, kill_switch()).err(),
 			Some(Rejection::Ambiguous),
 			"the same pulse can be synthesized at different positions relative to the local rip",
 		);
-	}
-
-	#[test]
-	fn parses_live_v3_attributes_and_skips_incompatible_records() {
-		let xml = br#"<ctdb xmlns="http://db.cuetools.net/ns/mmd-1.0#">
-			<entry confidence="8" crc32="e0a03be5" hasparity="http://p.cuetools.net/94933"
-				id="94933" npar="8" stride="5880" syndrome="U5VQSKpJeu1+GUqT6KNUrw=="
-				toc="0:11413:25024:45713:55220" trackcrcs="c6858467 bd788446 d479ac2e 193890d4"/>
-			<entry confidence="1" crc32="9b38421f" id="4700756" npar="16" stride="5880"
-				syndrome="U5VQSKpJeu1+GUqT6KNUr89AVe1jHL/mwiMSSBI9X2w="
-				toc="0:11413:25024:45713:55220" trackcrcs="c6858467 bd788446 dc379f45 193890d4"/>
-			<entry confidence="12" crc32="00000001" id="2" npar="8" stride="5881"
-				syndrome="U5VQSKpJeu1+GUqT6KNUrw==" toc="0:11413:25024:45713:55220"
-				trackcrcs="c6858467 bd788446 d479ac2e 193890d4"/>
-		</ctdb>"#;
-		// The local disc has a pregap and a data session outside the audio image.
-		let toc = Toc::from_parts(vec![250, 11_663, 25_274, 45_963], Some(66_870), 70_000).unwrap();
-		let lengths: Vec<_> = toc.audio_tracks().map(|track| track.duration().samples() as usize).collect();
-		let entries = parse(xml, &toc, &lengths).unwrap();
-		assert_eq!(
-			entries.len(),
-			2,
-			"unsupported stride is skipped and checksum-only entries are retained",
-		);
-		let entry = &entries[0];
-		assert_eq!(entry.id(), 94_933, "confidence order");
-		assert_eq!(entry.disc_checksum(), 0xe0a0_3be5, "disc CRC");
-		assert_eq!(entry.reference().syndrome()[0], 0x9553, "little-endian syndrome");
-		assert_eq!(entry.checks[0], (0..11_413 * 588, 0xc685_8467), "track CRC range");
-		assert_eq!(
-			entry.parity_url(),
-			Some("http://p.cuetools.net/94933"),
-			"verified S3 HTTPS host",
-		);
-		assert!(entries[1].parity_url.is_none(), "checksum-only entry");
 	}
 }

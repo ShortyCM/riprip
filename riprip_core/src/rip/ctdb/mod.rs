@@ -11,6 +11,7 @@ mod rs;
 
 use crate::{
 	KillSwitch,
+	macros::log,
 	RipOptions,
 	RipSample,
 	RipState,
@@ -22,6 +23,8 @@ use cdtoc::{
 	Toc,
 	Track,
 };
+use dactyl::traits::NiceInflection;
+use lookup::Entry;
 use repair::{
 	checksum,
 	Geometry,
@@ -98,6 +101,23 @@ impl Coverage {
 
 
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+/// # Symbol Count.
+enum SymbolCount {
+	#[cfg(test)]
+	/// # Four.
+	Four = 4,
+
+	/// # Eight.
+	Eight = 8,
+
+	/// # Sixteen.
+	Sixteen = 16,
+}
+
+
+
 /// Publication and the work that can be skipped after the verification.
 #[derive(Default)]
 pub(super) struct Outcome {
@@ -113,20 +133,68 @@ pub(super) struct Outcome {
 
 
 
-/// Keep lookup results and downloads for one rip so successive passes reuse them.
+/// # CTDB Repair Session Data.
+///
+/// This struct is used to hold the general repair/parity-related details for
+/// the duration of the rip session.
 pub(super) struct Session {
-	/// Compatible records from the first lookup.
-	entries: Option<Vec<lookup::Entry>>,
-	/// Download results retained for this rip.
-	parity: BTreeMap<u64, Result<Vec<u16>, String>>,
-	/// Recheck the previous correction if only the guard windows were read.
+	/// # CTDB Entries w/ Parity.
+	entries: Vec<Entry>,
+
+	/// # Max Roots.
+	///
+	/// The largest symbol count among the entries.
+	max_roots: SymbolCount,
+
+	/// # Last Repair Details.
+	///
+	/// If only the guard windows were read, we'll want to recheck the correction.
 	last_repair: Option<(u64, Repair)>,
 }
 
 impl Session {
-	/// Start an independent CTDB session for the current disc.
-	pub(super) const fn new() -> Self {
-		Self { entries: None, parity: BTreeMap::new(), last_repair: None }
+	#[expect(clippy::option_if_let_else, reason = "Absolutely not. Haha.")]
+	/// # New Instance.
+	pub(super) fn new(toc: &Toc, opts: &RipOptions) -> Option<Self> {
+		// Skip completely if repair isn't in the cards.
+		if ! opts.ctdb_repair() { return None; }
+
+		if let Some(entries) = Entry::lookup(toc, opts) {
+			let mut max_roots = SymbolCount::Eight;
+			let mut min = NonZeroU16::MAX;
+			let mut max = NonZeroU16::MIN;
+			for e in &entries {
+				let confidence = e.confidence();
+				if confidence < min { min = confidence; }
+				if confidence > max { max = confidence; }
+				if
+					matches!(max_roots, SymbolCount::Eight) &&
+					e.reference().npar().get() == 16
+				{
+					max_roots = SymbolCount::Sixteen;
+				}
+			}
+
+			log!(
+				@debug
+				"Found {} with confidence of {}.",
+				entries.len().nice_inflect("potential parity record", "potential parity records"),
+				core::fmt::from_fn(|f|
+					if min == max { write!(f, "{min}") }
+					else { write!(f, "{min}..={max}") }
+				),
+			);
+
+			Some(Self {
+				entries,
+				max_roots,
+				last_repair: None,
+			})
+		}
+		else {
+			log!(@debug "No potential parity records were found.");
+			None
+		}
 	}
 
 	/// Validate and publish the currently saved evidence, if possible.
@@ -138,14 +206,15 @@ impl Session {
 		mode: Mode<'_>,
 	) -> Outcome {
 		if killed.killed() { return Outcome::default(); }
-		match run_inner(self, toc, opts, killed, mode) {
-			Ok(outcome) => outcome,
-			Err(message) => {
-				eprintln!("CTDB repair — {message}");
-				Outcome::default()
-			},
-		}
+		run_inner(self, toc, opts, killed, mode).unwrap_or_default()
 	}
+
+	#[must_use]
+	/// # Max Roots.
+	///
+	/// Return the maximum symbol count among the entries. This should always
+	/// be eight or sixteen.
+	const fn max_roots(&self) -> SymbolCount { self.max_roots }
 }
 
 
@@ -165,6 +234,7 @@ struct Audio {
 }
 
 impl Audio {
+	#[expect(clippy::too_many_lines, reason = "TODO.")]
 	/// Assemble INDEX 01 through audio lead-out. RipState has already applied
 	/// the drive offset. For unread boundaries, reuse strong adjacent overreads.
 	fn load(
@@ -173,12 +243,22 @@ impl Audio {
 		lengths: &[usize],
 		mode: Mode<'_>,
 		killed: KillSwitch,
-	) -> Result<Self, String> {
+	) -> Option<Self> {
 		let frames = lengths.iter().sum();
 		let mut pcm = Vec::new();
 		let mut quality = Vec::new();
-		pcm.try_reserve_exact(2 * frames).map_err(|_| "not enough memory for disc PCM")?;
-		quality.try_reserve_exact(frames).map_err(|_| "not enough memory for read quality")?;
+
+		if pcm.try_reserve_exact(2 * frames).is_err() {
+			let capacity = 2 * frames;
+			log!(@trace [capacity] "Failed to reserve memory for PCM data.");
+			return None;
+		}
+		if quality.try_reserve_exact(frames).is_err() {
+			let capacity = 2 * frames;
+			log!(@trace [capacity] "Failed to reserve memory for quality data.");
+			return None;
+		}
+
 		let mut boundaries = Vec::with_capacity(lengths.len() + 1);
 		let mut missing = 0;
 		let mut overlaps = Vec::new();
@@ -187,27 +267,37 @@ impl Audio {
 		let min_conf = opts.confidence();
 
 		for (idx, (track, &len)) in toc.audio_tracks().zip(lengths).enumerate() {
-			if killed.killed() { return Err("calculation cancelled".into()); }
+			if killed.killed() { return None; }
 
 			let start = quality.len();
 			boundaries.push(start);
 
-			let state = if mode.allows(track, opts) {
-				RipState::new(
-					toc,
-					track,
-					&opts.with_resume(true).with_reset(false),
-				).map_err(|err| err.to_string())?
-			}
-			else {
-				missing += 1;
-				pcm.resize(pcm.len() + 2 * len, 0);
-				quality.resize(start + len, Quality::Erasure);
-				continue;
-			};
+			let state =
+				if mode.allows(track, opts) {
+					RipState::new(
+						toc,
+						track,
+						&opts.with_resume(true).with_reset(false),
+					).ok()?
+				}
+				else {
+					missing += 1;
+					pcm.resize(pcm.len() + 2 * len, 0);
+					quality.resize(start + len, Quality::Erasure);
+					continue;
+				};
 
 			let samples = state.track_slice();
-			if samples.len() != len { return Err("saved track length differs from the disc".into()); }
+			if samples.len() != len {
+				std::hint::cold_path();
+				log!(
+					@trace [track.number()]
+					"Saved track sample length ({}) differs from TOC ({len}).",
+					samples.len(),
+				);
+				return None;
+			}
+
 			let (ar, ctdb) = verify_track(track, &state);
 			let trusted_ar = ar.is_some_and(|(a, b)| a.max(b) >= min_conf);
 			let trusted_ctdb = ctdb.is_some_and(|confidence| confidence >= u16::from(min_conf));
@@ -218,8 +308,12 @@ impl Audio {
 				let in_ar =
 					(idx != 0 || at >= ar_margin) &&
 					(idx + 1 != lengths.len() || at + ar_margin < len);
-				let ctdb_left = if idx == 0 { usize::from(STRIDE.get()) * 2 } else { usize::from(STRIDE.get()) };
-				let ctdb_right = if idx + 1 == lengths.len() { trim_end + usize::from(STRIDE.get()) } else { usize::from(STRIDE.get()) };
+				let ctdb_left =
+					if idx == 0 { usize::from(STRIDE.get()) * 2 }
+					else { usize::from(STRIDE.get()) };
+				let ctdb_right =
+					if idx + 1 == lengths.len() { trim_end + usize::from(STRIDE.get()) }
+					else { usize::from(STRIDE.get()) };
 				let in_ctdb = at >= ctdb_left && at + ctdb_right < len;
 				quality.push(
 					if (trusted_ar && in_ar) || (trusted_ctdb && in_ctdb) { Quality::Trusted }
@@ -267,12 +361,13 @@ impl Audio {
 			}
 		}
 
-		Ok(Self { pcm, quality, boundaries, missing, overlap_changes })
+		Some(Self { pcm, quality, boundaries, missing, overlap_changes })
 	}
 }
 
 
 
+#[expect(clippy::cast_possible_truncation, reason = "False positive.")]
 /// Install a unique verified repair at the normal rip paths.
 fn run_inner(
 	session: &mut Session,
@@ -280,99 +375,108 @@ fn run_inner(
 	opts: &RipOptions,
 	killed: KillSwitch,
 	mode: Mode<'_>,
-) -> Result<Outcome, String> {
-	let lengths: Vec<_> = toc.audio_tracks().map(|track| {
-		usize::try_from(track.duration().samples()).map_err(|_| "unsupported track length")
-	}).collect::<Result<_, _>>()?;
-	let frames = lengths.iter().try_fold(0_usize, |sum, &len| sum.checked_add(len))
-		.ok_or("unsupported audio length")?;
-	let geometry = Geometry::new(frames).ok_or("unsupported audio length")?;
-	let minimum = u16::from(opts.confidence());
-	if session.entries.is_none() {
-		session.entries = Some(Vec::new());
-		let mut entries = lookup::lookup(toc, &lengths)
-			.ok_or("no lookup data")?;
-		let available = entries.iter().filter(|entry| entry.parity_url().is_some()).count();
-		let low = entries.iter().filter(|e| e.confidence().get() < minimum && e.parity_url().is_some()).count();
-		eprintln!("CTDB repair — {available} compatible records advertise parity, {low} below confidence {minimum}");
-		entries.retain(|entry| entry.confidence().get() >= minimum);
-		if entries.is_empty() { return Err(format!("no CTDB records at confidence {minimum} or higher")); }
-		session.entries = Some(entries);
-	}
-	let Some(entries) = session.entries.as_deref().filter(|entries| !entries.is_empty())
-	else { return Ok(Outcome::default()); };
-	if !toc.audio_tracks().any(|track| {
+) -> Option<Outcome> {
+	let lengths: Vec<usize> = toc.audio_tracks()
+		.map(|track| track.duration().samples() as usize)
+		.collect();
+	let frames = toc.duration().samples() as usize;
+	let Some(geometry) = Geometry::new(frames) else {
+		log!(@trace [frames] "Unsupported Geometry length.");
+		return None;
+	};
+	let entries = session.entries.as_slice();
+
+	if ! toc.audio_tracks().any(|track|
 		mode.allows(track, opts) &&
-			state_path(toc, track).is_ok_and(|path| path.is_file())
-	}) {
-		let max = entries.iter()
-			.filter(|entry| entry.parity_url().is_some())
-			.map(|entry| entry.reference().npar().get())
-			.max()
-			.unwrap_or(0);
-		return Err(format!("no saved audio to assess. At most {max} parity rows are advertised, with {} unread frames per lane",
-			geometry.rows()));
+		state_path(toc, track).is_ok_and(|path| path.is_file())
+	) {
+		log!(@trace "No saved audio to assess.");
+		return None;
 	}
 
 	let audio = Audio::load(toc, opts, &lengths, mode, killed)?;
 	if audio.missing != 0 {
-		eprintln!("CTDB repair — {} audio tracks have no saved state", audio.missing);
+		log!(
+			@trace
+			"{} no saved state.",
+			audio.missing.nice_inflect("audio track has", "audio tracks have"),
+		);
 	}
-	let max_roots = entries.iter()
-		.filter(|e|
-			e.parity_url().is_some() &&
-			! session.parity.get(&e.id()).is_some_and(Result::is_err)
-		)
-		.map(|e| usize::from(e.reference().npar().get()))
-		.max()
-		.unwrap_or(0);
+
 	let previous = session.last_repair.as_ref().and_then(|(id, repair)| {
 		let entry = entries.iter().find(|entry| entry.id() == *id)?;
 		let window = geometry.window(repair.offset);
-		(checksum(&audio.pcm, window.clone(), &repair.corrections) == entry.disc_checksum() &&
-			matches_tracks(&audio.pcm, entry, window, repair.offset, &repair.corrections))
+		(
+			checksum(&audio.pcm, window.clone(), &repair.corrections) == entry.disc_checksum() &&
+			matches_tracks(&audio.pcm, entry, window, repair.offset, &repair.corrections)
+		)
 			.then(|| (entry, repair.clone()))
 	});
-	let (entry, repair) = if let Some(candidate) = previous {
-		candidate
-	}
-	else {
-		let crcs = unchanged_crcs(&audio.pcm, geometry, killed);
-		let already_verified = crcs.iter().find_map(|&(offset, crc)| {
-			entries.iter().find(|e| e.disc_checksum() == crc &&
-				matches_tracks(&audio.pcm, e, geometry.window(offset), offset, &[]))
-				.map(|entry| (offset, entry))
-		});
-		if let Some((offset, entry)) = already_verified {
-			(entry, Repair { offset, corrections: Vec::new() })
-		}
+	let (entry, repair) =
+		if let Some(candidate) = previous { candidate }
 		else {
-			if max_roots == 0 { return Err("no usable CTDB parity".into()); }
-			let snapshot = Snapshot::new(geometry, &audio.pcm, &audio.quality, max_roots, killed)
-				.ok_or("calculation cancelled")?;
-			let Some(candidate) = find_repair(
-				&snapshot,
-				entries,
-				&mut session.parity,
-				killed,
-			)?
-			else { return Ok(Outcome::default()); };
-			candidate
-		}
-	};
+			let crcs = unchanged_crcs(&audio.pcm, geometry, killed);
+			let already_verified = crcs.iter().find_map(|&(offset, crc)| {
+				entries.iter().find_map(|e|
+					if
+						e.disc_checksum() == crc &&
+						matches_tracks(&audio.pcm, e, geometry.window(offset), offset, &[])
+					{
+						Some((offset, e))
+					}
+					else { None }
+				)
+			});
+			if let Some((offset, entry)) = already_verified {
+				(entry, Repair { offset, corrections: Vec::new() })
+			}
+			else {
+				let snapshot = Snapshot::new(
+					geometry,
+					&audio.pcm,
+					&audio.quality,
+					session.max_roots(),
+					killed,
+				)?;
+				if let Some(candidate) = find_repair(&snapshot, entries, killed) {
+					candidate
+				}
+				else { return Some(Outcome::default()); }
+			}
+		};
 	let window = geometry.window(repair.offset);
-	let outside = audio.quality[..window.start].iter().chain(&audio.quality[window.end..])
-		.filter(|&&q| matches!(q, Quality::Weak | Quality::Erasure)).count();
+	let outside = audio.quality[..window.start].iter()
+		.chain(&audio.quality[window.end..])
+		.filter(|&&q| matches!(q, Quality::Weak | Quality::Erasure))
+		.count();
 	if outside != 0 {
-		eprintln!("CTDB repair — {outside} uncertain stereo frames lie outside verified coverage");
+		log!(
+			@trace
+			"{} lie outside verified coverage.",
+			outside.nice_inflect("uncertain stereo frame", "uncertain stereo frames"),
+		);
 	}
+
 	let Mode::Repair { refresh, .. } = mode;
-	let tracks = output::publish(toc, killed, &audio, &repair, window.clone(), entry.confidence().get(), refresh)?;
-	eprintln!("CTDB repair — verified {} corrected channel words at offset {:+} frames",
-		repair.corrections.len(), repair.offset);
+	let tracks = output::publish(
+		toc,
+		killed,
+		&audio,
+		&repair,
+		window.clone(),
+		entry.confidence().get(),
+		refresh,
+	)?;
+
+	log!(
+		@trace
+		"Verified {} at offset {:+} frames.",
+		repair.corrections.len().nice_inflect("corrected channel word", "corrected channel words"),
+		repair.offset,
+	);
 	let coverage = track_coverage(toc, opts, &audio, window);
 	session.last_repair = Some((entry.id(), repair));
-	Ok(Outcome { tracks, coverage, confidence: entry.confidence().get() })
+	Some(Outcome { tracks, coverage, confidence: entry.confidence().get() })
 }
 
 /// Exclude reachable, uncertain guard samples from the early-stop decision.
@@ -411,36 +515,25 @@ fn track_coverage(toc: &Toc, opts: &RipOptions, audio: &Audio, window: Range<usi
 /// Evaluate eligible parity records and require agreement on the corrected PCM.
 fn find_repair<'a>(
 	snapshot: &Snapshot<'_>,
-	entries: &'a [lookup::Entry],
-	parity_cache: &mut BTreeMap<u64, Result<Vec<u16>, String>>,
+	entries: &'a [Entry],
 	killed: KillSwitch,
-) -> Result<Option<(&'a lookup::Entry, Repair)>, String> {
-	let mut verified: Option<(&lookup::Entry, Repair)> = None;
+) -> Option<(&'a Entry, Repair)> {
+	let mut verified: Option<(&Entry, Repair)> = None;
 	let mut ambiguous = false;
 	for entry in entries {
-		if killed.killed() { return Err("calculation cancelled".into()); }
-		let label = format!("{:08x} (record {}, confidence {})", entry.disc_checksum(), entry.id(), entry.confidence().get());
-		if entry.parity_url().is_none() {
-			continue;
-		}
-		let parity = match parity_cache.entry(entry.id()).or_insert_with(|| lookup::parity(entry)) {
-			Ok(data) => data,
-			Err(err) => {
-				eprintln!("  {label} — {err}");
-				continue;
-			},
-		};
+		if killed.killed() { return None; }
+
+		let parity = entry.parity_data();
 		let repair = match snapshot.find(entry, parity, killed) {
 			Ok(repair) => repair,
-			Err(Rejection::Cancelled) => return Err("calculation cancelled".into()),
+			Err(Rejection::Cancelled) => return None,
 			Err(reason) => {
-				eprintln!("  {label} — {}", reason.description());
-				ambiguous |= reason == Rejection::Ambiguous;
+				ambiguous |= matches!(reason, Rejection::Ambiguous);
 				continue;
 			},
 		};
 
-		if repair.corrections.is_empty() { return Ok(Some((entry, repair))); }
+		if repair.corrections.is_empty() { return Some((entry, repair)); }
 
 		if let Some((_, current)) = &verified {
 			ambiguous |= current.corrections != repair.corrections;
@@ -448,8 +541,12 @@ fn find_repair<'a>(
 		else { verified = Some((entry, repair)); }
 	}
 
-	if ambiguous { return Err("CTDB records or offsets imply different verified corrections".into()); }
-	verified.map(Some).ok_or_else(|| "no CRC-verified repair at the requested confidence".into())
+	if ambiguous {
+		log!(@warn "Parity corrections are too ambiguous to apply.");
+		return None;
+	}
+
+	verified
 }
 
 /// Encode one stereo frame in WAV byte order.

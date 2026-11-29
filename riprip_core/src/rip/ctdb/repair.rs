@@ -8,6 +8,7 @@ use super::{
 		Field,
 		MAX_PARITY,
 	},
+	SymbolCount,
 };
 use crate::KillSwitch;
 use crc32fast::Hasher;
@@ -136,19 +137,6 @@ pub(super) enum Rejection {
 	Cancelled,
 }
 
-impl Rejection {
-	/// A report for the command-line assessment.
-	pub(super) const fn description(self) -> &'static str {
-		match self {
-			Self::Alignment => "no supported offset passed the sampled codeword checks",
-			Self::Codeword => "no alignment could correct every lane while preserving verified audio",
-			Self::Checksum => "decoded candidate failed the published CRCs",
-			Self::Ambiguous => "different corrections passed verification at multiple offsets",
-			Self::Cancelled => "calculation cancelled",
-		}
-	}
-}
-
 
 
 #[derive(Default, Clone, Copy)]
@@ -268,12 +256,12 @@ impl<'a, const S: u16> Snapshot<'a, S> {
 		geometry: Geometry<S>,
 		pcm: &'a [u16],
 		quality: &'a [Quality],
-		roots: usize,
+		roots: SymbolCount,
 		killed: KillSwitch,
 	) -> Option<Self> {
 		let range = geometry.window(0);
 		let samples = &pcm[2 * range.start..2 * range.end];
-		let mut syndromes = vec![0_u16; (Self::LANES.get() as usize) * roots];
+		let mut syndromes = vec![0_u16; (Self::LANES.get() as usize) * (roots as usize)];
 		for (root, sums) in syndromes.chunks_exact_mut(usize::from(Self::LANES.get())).enumerate() {
 			if killed.killed() { return None; }
 			let [low, high] = Field::multiplier(Field::alpha(root));

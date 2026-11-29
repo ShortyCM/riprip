@@ -177,7 +177,7 @@ impl<'a> Ripper<'a> {
 		// Load a bunch of other stuff!
 		let toc = self.disc.toc();
 		let resume = self.opts.resume();
-		let mut ctdb = self.opts.ctdb_repair().then(ctdb::Session::new);
+		let mut ctdb = ctdb::Session::new(toc, &self.opts);
 		let mut checked_states = false;
 		progress.reset(self.total);
 		progress.set_title(Some(Msg::new(("Initializing", AnsiColor::Misc199), standby_msg())));

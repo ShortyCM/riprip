@@ -9,14 +9,13 @@ use cdtoc::{
 	Track,
 };
 use crate::{
+	cache_path,
+	cache_prefix,
 	CACHE_SCRATCH,
 	KillSwitch,
+	macros::log,
 	SavedRips,
-	cache::{
-		cache_path,
-		cache_prefix,
-		track_path,
-	},
+	track_path,
 };
 use std::{
 	fs,
@@ -37,6 +36,7 @@ use super::{
 	pcm_frame,
 	repair::Repair,
 };
+use tempfile::TempDir;
 
 
 
@@ -61,57 +61,85 @@ pub(in crate::rip) fn confidence(toc: &Toc, track: Track, wav: &Path) -> Option<
 }
 
 /// Write every affected or missing WAV before replacing any normal output.
-pub(super) fn publish(toc: &Toc, killed: KillSwitch, audio: &Audio, repair: &Repair,
-	window: Range<usize>, confidence: u16, refresh: &[u8]) -> Result<SavedRips, String> {
-	let first = toc.audio_tracks().next().ok_or("no audio tracks")?;
-	let path = track_path(toc, first).map_err(|err| err.to_string())?;
-	let parent = path.parent().ok_or("missing output directory")?;
-	let stage = tempfile::Builder::new().prefix(".ctdb-stage-").tempdir_in(parent)
-		.map_err(|err| format!("cannot stage verified repair ({err})"))?;
+pub(super) fn publish(
+	toc: &Toc,
+	killed: KillSwitch,
+	audio: &Audio,
+	repair: &Repair,
+	window: Range<usize>,
+	confidence: u16,
+	refresh: &[u8],
+) -> Option<SavedRips> {
+	fn tmpdir(toc: &Toc) -> Option<TempDir> {
+		let first = toc.audio_tracks().next()?;
+		let path = track_path(toc, first).ok()?;
+		let parent = path.parent()?;
+		tempfile::Builder::new()
+			.prefix(".ctdb-stage-")
+			.tempdir_in(parent)
+			.ok()
+	}
+
+	let Some(stage) = tmpdir(toc) else {
+		log!(@warn "Unable to stage verified repairs.");
+		return None;
+	};
+
 	let mut tracks = SavedRips::new();
 	let mut replacements = Vec::new();
 	let mut patches = repair.corrections.iter().peekable();
 	for (idx, track) in toc.audio_tracks().enumerate() {
-		if killed.killed() { return Err("export cancelled".into()); }
+		if killed.killed() || audio.boundaries.len() <= idx { return None; }
+
 		let start = audio.boundaries[idx];
 		let end = audio.boundaries[idx + 1];
-		let dst = track_path(toc, track).map_err(|err| err.to_string())?;
-		let changed = patches.peek().is_some_and(|&&(at, _)| at < end * 2) ||
+		let dst = track_path(toc, track).ok()?;
+		let changed =
+			patches.peek().is_some_and(|&&(at, _)| at < end * 2) ||
 			audio.overlap_changes.get(audio.overlap_changes.partition_point(|&at| at < start))
 				.is_some_and(|&at| at < end) || refresh.contains(&track.number());
 		let covered = start.max(window.start)..end.min(window.end);
 		if covered.is_empty() { continue; }
-		if !changed && {
-			let source = &audio.pcm[2 * covered.start..2 * covered.end];
-			matches_wave(&dst, end - start, covered.start - start, source).unwrap_or(false)
-		} { continue; }
+		if
+			! changed &&
+			{
+				let source = &audio.pcm[2 * covered.start..2 * covered.end];
+				matches_wave(&dst, end - start, covered.start - start, source).unwrap_or(false)
+			}
+		{ continue; }
 
 		let src = stage.path().join(format!("{idx}.wav"));
-		let frames = audio.pcm[2 * start..2 * end].as_chunks::<2>().0.iter().enumerate().map(|(i, words)| {
-			let mut frame = *words;
-			for (channel, word) in frame.iter_mut().enumerate() {
-				if patches.peek().is_some_and(|&&(at, _)| at == 2 * (start + i) + channel) {
-					*word ^= patches.next().expect("checked correction").1;
+		let frames = audio.pcm[2 * start..2 * end].as_chunks::<2>().0
+			.iter()
+			.enumerate()
+			.map(|(i, words)| {
+				let mut frame = *words;
+				for (channel, word) in frame.iter_mut().enumerate() {
+					if patches.peek().is_some_and(|&&(at, _)| at == 2 * (start + i) + channel) {
+						*word ^= patches.next().expect("checked correction").1;
+					}
 				}
-			}
-			pcm_frame(frame)
-		});
-		crate::rip::data::write_wave(&src, frames).map_err(|err| err.to_string())?;
-		let crc = wave_crc(&src).map_err(|err| format!("cannot fingerprint staged WAV ({err})"))?;
+				pcm_frame(frame)
+			});
+		crate::rip::data::write_wave(&src, frames).ok()?;
+		let crc = wave_crc(&src).ok()?;
 		let staged_marker = stage.path().join(format!("{idx}.info"));
 		let mut marker = Vec::from(MARKER_MAGIC);
 		marker.extend(track_id(toc, track).to_le_bytes());
 		marker.extend(crc.to_le_bytes());
 		marker.extend(confidence.to_le_bytes());
-		fs::write(&staged_marker, marker).map_err(|err| format!("cannot stage repair metadata ({err})"))?;
-		let marker_dst = marker_path(toc, track).map_err(|err| err.to_string())?;
+		if let Err(e) = fs::write(&staged_marker, marker) {
+			log!(@warn "Unable to stage repair metadata ({e})");
+			return None;
+		}
+		let marker_dst = marker_path(toc, track).ok()?;
 		replacements.push((src, dst.clone()));
 		replacements.push((staged_marker, marker_dst));
 		tracks.insert(track.number(), (dst, None, Some(confidence)));
 	}
 
-	install(stage, &replacements, killed)?;
-	Ok(tracks)
+	install(stage, &replacements, killed).ok()?;
+	Some(tracks)
 }
 
 /// Confirm a retained WAV contains the verified slice before skipping its reads.
