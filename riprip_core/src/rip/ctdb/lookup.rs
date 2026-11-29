@@ -61,7 +61,7 @@ impl Entry {
 				if e.has_parity_data() && e.confidence().get() < min_confidence {
 					log!(
 						@trace
-						"Skipping parity entry {}; confidence {} is less than minimum ({min_confidence}).",
+						"Skipping CTDB parity entry {}; confidence {} is less than minimum ({min_confidence}).",
 						e.id(),
 						e.confidence(),
 					);
@@ -152,7 +152,7 @@ fn fetch_parity(entry: &CtdbLookupEntry) -> Option<CtdbParityData> {
 
 	let Some(data) = entry.parity_settings().parse_parity_data(&raw) else {
 		std::hint::cold_path();
-		log!(@trace [url, raw] "Unable to parse parity data.");
+		log!(@trace [url, raw] "Unable to parse CTDB parity data.");
 		return None;
 	};
 	Some(data)

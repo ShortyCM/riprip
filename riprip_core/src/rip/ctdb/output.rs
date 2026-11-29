@@ -82,7 +82,7 @@ pub(super) fn publish(
 	}
 
 	let Some(stage) = tmpdir(toc) else {
-		log!(@warn "Unable to stage verified repairs.");
+		log!(@warn "CTDB Repair: unable to stage verified repairs.");
 		return None;
 	};
 
@@ -130,7 +130,7 @@ pub(super) fn publish(
 		marker.extend(crc.to_le_bytes());
 		marker.extend(confidence.to_le_bytes());
 		if let Err(e) = fs::write(&staged_marker, marker) {
-			log!(@warn "Unable to stage repair metadata ({e})");
+			log!(@warn "CTDB Repair: unable to stage repair metadata ({e})");
 			return None;
 		}
 		let marker_dst = marker_path(toc, track).ok()?;

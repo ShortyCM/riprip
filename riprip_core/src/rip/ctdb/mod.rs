@@ -256,12 +256,12 @@ impl Audio {
 
 		if pcm.try_reserve_exact(2 * frames).is_err() {
 			let capacity = 2 * frames;
-			log!(@trace [capacity] "Failed to reserve memory for PCM data.");
+			log!(@trace [capacity] "CTDB Repair: failed to reserve memory for PCM data.");
 			return None;
 		}
 		if quality.try_reserve_exact(frames).is_err() {
 			let capacity = 2 * frames;
-			log!(@trace [capacity] "Failed to reserve memory for quality data.");
+			log!(@trace [capacity] "CTDB Repair: failed to reserve memory for quality data.");
 			return None;
 		}
 
@@ -298,7 +298,7 @@ impl Audio {
 				std::hint::cold_path();
 				log!(
 					@trace [track.number()]
-					"Saved track sample length ({}) differs from TOC ({len}).",
+					"CTDB Repair: saved track sample length ({}) differs from TOC ({len}).",
 					samples.len(),
 				);
 				return None;
@@ -387,7 +387,7 @@ fn run_inner(
 		.collect();
 	let frames = toc.duration().samples() as usize;
 	let Some(geometry) = Geometry::new(frames) else {
-		log!(@trace [frames] "Unsupported Geometry length.");
+		log!(@trace [frames] "CTDB Repair: unsupported Geometry length.");
 		return None;
 	};
 	let entries = session.entries.as_slice();
@@ -396,7 +396,7 @@ fn run_inner(
 		mode.allows(track, opts) &&
 		state_path(toc, track).is_ok_and(|path| path.is_file())
 	) {
-		log!(@trace "No saved audio to assess.");
+		log!(@trace "CTDB Repair: no saved audio to assess.");
 		return None;
 	}
 
@@ -404,7 +404,7 @@ fn run_inner(
 	if audio.missing != 0 {
 		log!(
 			@trace
-			"{} no saved state.",
+			"CTDB Repair: {} no saved state.",
 			audio.missing.nice_inflect("audio track has", "audio tracks have"),
 		);
 	}
@@ -458,7 +458,7 @@ fn run_inner(
 	if outside != 0 {
 		log!(
 			@trace
-			"{} lie outside verified coverage.",
+			"CTDB Repair: {} lie outside verified coverage.",
 			outside.nice_inflect("uncertain stereo frame", "uncertain stereo frames"),
 		);
 	}
@@ -475,7 +475,7 @@ fn run_inner(
 
 	log!(
 		@trace
-		"Verified {} at offset {:+} frames.",
+		"CTDB Repair: verified {} at offset {:+} frames.",
 		repair.corrections.len().nice_inflect("corrected channel word", "corrected channel words"),
 		repair.offset,
 	);

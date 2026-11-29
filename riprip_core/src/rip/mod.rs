@@ -842,7 +842,7 @@ impl RipEntry {
 	/// the state data at all.
 	fn skippable(&self) -> bool {
 		self.dst.is_some() && (self.quality.1.is_confirmed() ||
-			self.ctdb_coverage.as_ref().is_some_and(|coverage| !coverage.needs_reads))
+			self.ctdb_coverage.as_ref().is_some_and(|coverage| ! coverage.needs_reads))
 	}
 
 	/// # Verify Entry.
