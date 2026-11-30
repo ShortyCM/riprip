@@ -187,7 +187,7 @@ impl RipSample {
 	/// the sample is marked as `Lead`.
 	pub(crate) fn update_repair(&mut self, new: Sample) {
 		if ! matches!(self, Self::Lead) && self.as_array() != new {
-			*self = Self::Maybe(ContentiousSample::Maybe1((new, 1)));
+			*self = Self::Maybe(ContentiousSample::Maybe1((new, u8::MAX)));
 		}
 	}
 
