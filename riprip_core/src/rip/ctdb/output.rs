@@ -116,8 +116,8 @@ pub(super) fn publish(
 			.map(|(i, words)| {
 				let mut frame = *words;
 				for (channel, word) in frame.iter_mut().enumerate() {
-					if patches.peek().is_some_and(|&&(at, _)| at == 2 * (start + i) + channel) {
-						*word ^= patches.next().expect("checked correction").1;
+					if let Some(next_patch) = patches.next_if(|&&(at, _)| at == 2 * (start + i) + channel) {
+						*word ^= next_patch.1;
 					}
 				}
 				pcm_frame(frame)
@@ -169,8 +169,11 @@ fn matches_wave(path: &Path, frames: usize, start: usize, pcm: &[u16]) -> io::Re
 }
 
 /// Keep backups until all same-filesystem replacements have succeeded.
-fn install(stage: tempfile::TempDir, replacements: &[(PathBuf, PathBuf)],
-	killed: KillSwitch) -> Result<(), String> {
+fn install(
+	stage: tempfile::TempDir,
+	replacements: &[(PathBuf, PathBuf)],
+	killed: KillSwitch,
+) -> Result<(), String> {
 	let backups = replacements.iter().enumerate().map(|(i, (_, dst))| {
 		match fs::symlink_metadata(dst) {
 			Ok(meta) if meta.is_file() => {
