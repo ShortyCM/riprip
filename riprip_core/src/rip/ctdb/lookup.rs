@@ -79,7 +79,7 @@ impl Entry {
 						else {
 							let rng = track.sector_range();
 							let start = ((rng.start as usize) * usize::from(SAMPLES_PER_SECTOR)).checked_sub(leadin)?;
-							let end = ((rng.end as usize) & usize::from(SAMPLES_PER_SECTOR)).checked_sub(leadin)?;
+							let end = ((rng.end as usize) * usize::from(SAMPLES_PER_SECTOR)).checked_sub(leadin)?;
 							Some((start..end, crc))
 						}
 					)
