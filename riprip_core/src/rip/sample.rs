@@ -178,6 +178,7 @@ impl RipSample {
 		}
 	}
 
+	#[must_use]
 	/// # Update Repair.
 	///
 	/// This method is used after an allegedly-successful CTDB repair pass
@@ -185,10 +186,12 @@ impl RipSample {
 	///
 	/// No change is made if the current sample matches the replacement, or if
 	/// the sample is marked as `Lead`.
-	pub(crate) fn update_repair(&mut self, new: Sample) {
+	pub(crate) fn update_repair(&mut self, new: Sample) -> bool {
 		if ! matches!(self, Self::Lead) && self.as_array() != new {
 			*self = Self::Maybe(ContentiousSample::Maybe1((new, u8::MAX)));
+			true
 		}
+		else { false }
 	}
 
 	/// # Update New Bad Sample.

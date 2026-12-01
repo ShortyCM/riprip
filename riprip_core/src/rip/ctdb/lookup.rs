@@ -461,48 +461,6 @@ mod tests {
 	}
 
 	#[test]
-	fn verified_checkpoint_keeps_only_reachable_guards_and_htoa_pending() {
-		use super::super::{Audio, track_coverage};
-		use crate::{RipOptions, ReadOffset, rip::RipEntry};
-		let toc = cdtoc::Toc::from_cdtoc("2+326+35F+396").unwrap();
-		let opts = RipOptions::default().with_offset(ReadOffset::try_from(6).unwrap());
-		assert!(toc.htoa().is_some(), "the fixture has audio before track one");
-		let first = toc.audio_leadin_normalized().cast_signed() * 588;
-		let length = usize::try_from(toc.duration().samples()).unwrap();
-		let split = usize::try_from(toc.audio_tracks().next().unwrap().duration().samples()).unwrap();
-		let mut audio = Audio {
-			pcm: Vec::new(), quality: vec![Quality::Likely; length],
-			boundaries: vec![0, split, length], missing: 0, overlap_changes: Vec::new(),
-		};
-		audio.quality[0] = Quality::Weak;
-		audio.quality[split / 2] = Quality::Erasure;
-		audio.quality[length - 1] = Quality::Erasure;
-		let window = 10..length - 10;
-		let mut coverage = track_coverage(&toc, &opts, &audio, window.clone());
-		let mut first_track = RipEntry::new(&toc, 1, 0).unwrap();
-		first_track.dst = Some("01.wav".into());
-		first_track.ctdb_coverage = coverage.remove(&1);
-		let guard = first_track.ctdb_coverage.as_ref().unwrap();
-		assert!(guard.needs_sample(first), "keep the reachable leading guard");
-		assert!(! guard.needs_sample(first + 10), "skip the verified audio at the boundary");
-		assert!(! first_track.skippable(), "an uncertain reachable guard still needs a pass");
-
-		let mut last_track = RipEntry::new(&toc, 2, 0).unwrap();
-		last_track.dst = Some("02.wav".into());
-		last_track.ctdb_coverage = coverage.remove(&2);
-		assert!(
-			last_track.skippable(),
-			"an offset-inaccessible tail cannot benefit from more passes",
-		);
-		let htoa = RipEntry::new(&toc, 0, 0).unwrap();
-		assert!(coverage.is_empty() && !htoa.skippable(), "CTDB adds no coverage for HTOA");
-
-		audio.quality[0] = Quality::Likely;
-		first_track.ctdb_coverage = track_coverage(&toc, &opts, &audio, window).remove(&1);
-		assert!(first_track.skippable(), "another pass recovered the final reachable guard");
-	}
-
-	#[test]
 	fn rejects_crc_valid_patches_at_ambiguous_offsets() {
 		let geometry = Geometry::<10>::new(260).unwrap();
 		let mut original = vec![0; 520];

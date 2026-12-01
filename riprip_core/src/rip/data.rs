@@ -21,6 +21,7 @@ use crate::{
 	state_path,
 	track_path,
 };
+use dactyl::NiceU64;
 use std::{
 	fs::File,
 	io::{
@@ -34,6 +35,7 @@ use std::{
 	range::legacy::Range,
 };
 use super::{
+	ctdb::Outcome,
 	OffsetRipIter,
 	sample::RipSector,
 	TrackQuality,
@@ -149,17 +151,23 @@ impl RipState {
 	///
 	/// Load the state, replacing its samples with those from an allegedly
 	/// repaired wave export.
-	pub(crate) fn from_repair(toc: &Toc, track: Track, opts: &RipOptions)
-	-> Option<Self> {
+	pub(super) fn from_repair(
+		toc: &Toc,
+		track: Track,
+		opts: &RipOptions,
+		outcome: &Outcome,
+	) -> Option<Self> {
+		if ! outcome.repaired(track) { return None; }
+		let src = outcome.track_path(track)?;
+		// let dst = track_path(toc, track).ok()?;
+
 		let mut state = Self::new(
 			toc,
 			track,
 			&opts.with_resume(true).with_reset(false),
 		).ok()?;
 
-		// Load and parse the wave.
-		let dst = track_path(toc, track).ok()?;
-		let wav = std::fs::read(&dst).ok()?;
+		let wav = std::fs::read(&src).ok()?;
 		let (wav_slice, rem) = wav.get(WAVE_HEADER.len()..)?.as_chunks::<{BYTES_PER_SAMPLE as usize}>();
 		if ! rem.is_empty() { return None; }
 
@@ -169,12 +177,24 @@ impl RipState {
 		if state_slice.len() != wav_slice.len() { return None; }
 
 		// Replace the samples.
+		let mut replaced = 0_u64;
 		for (old, new) in state_slice.iter_mut().zip(wav_slice) {
-			old.update_repair(*new);
+			if old.update_repair(*new) {
+				replaced += 1;
+			}
 		}
 
-		// Return it!
-		Some(state)
+		// Return it if we changed anything.
+		if replaced == 0 { None }
+		else {
+			log!(
+				@trace
+				"Found {} candidate sample replacements for track #{}.",
+				NiceU64::from(replaced),
+				track.number(),
+			);
+			Some(state)
+		}
 	}
 
 	/// # Replace (Track).
@@ -475,6 +495,20 @@ impl RipState {
 		self.data.hash(&mut hasher);
 		hasher.finalize()
 	}
+
+	/// # Slice Hash.
+	///
+	/// A quick hash of the samples that would wind up being exported, and
+	/// nothing else.
+	pub(crate) fn pcm_hash(&self) -> u32 {
+		use std::hash::Hash;
+		let mut hasher = crc32fast::Hasher::new();
+		for sample in self.track_slice() {
+			sample.as_array().hash(&mut hasher);
+		}
+		hasher.finalize()
+	}
+
 }
 
 

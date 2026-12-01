@@ -10,13 +10,14 @@ mod rs;
 
 
 use crate::{
+	cache_path,
+	CACHE_SCRATCH,
 	KillSwitch,
 	macros::log,
 	RipOptions,
 	RipSample,
 	RipState,
 	SAMPLES_PER_SECTOR,
-	SavedRips,
 	state_path,
 };
 use cdtoc::{
@@ -38,10 +39,10 @@ use repair::{
 };
 use std::{
 	num::NonZeroU16,
-	collections::BTreeMap,
-	ops::Range,
+	path::PathBuf,
 };
 use super::verify_track;
+use tempfile::TempDir;
 
 
 
@@ -84,54 +85,12 @@ impl RepairState {
 
 
 
-#[derive(Clone)]
-/// # Track Coverage Details.
-///
-/// This struct holds the (offset-corrected) confirmed coverage range for a
-/// single track.
-pub(super) struct Coverage {
-	/// # Accessible Track Range (samples).
-	track: Range<i32>,
-
-	/// # Interval Confirmed by CTDB.
-	verified: Range<i32>,
-
-	/// # Physical Reads Needed?
-	///
-	/// Reachable guard samples still needing physical evidence.
-	///
-	/// TODO: this probably needs to be removed and split into a separate PR
-	/// as the normal ripping behaviors don't consider this edge case when
-	/// confirming reads.
-	pub(super) needs_reads: bool,
-
-	/// # Approximate Repair Quality.
-	///
-	/// TODO: same as above, subsequent rip passes can moot this assessment.
-	pub(super) quality: super::TrackQuality,
-}
-
-impl Coverage {
-	/// # Guard Window Sample?
-	///
-	/// Returns `true` if the sample belongs to this track and lies in a guard
-	/// window.
-	///
-	/// TODO: same as `needs_reads` and `quality`, this should probably be
-	/// removed.
-	pub(super) fn needs_sample(&self, position: i32) -> bool {
-		self.track.contains(&position) && !self.verified.contains(&position)
-	}
-}
-
-
-
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 /// # Symbol Count.
 ///
 /// This enum represents the two possible "npar" sizes supported by repair,
-/// plus a third used only for deconstructed unit tests.
+/// plus a third used only by some deconstructed unit tests.
 enum SymbolCount {
 	#[cfg(test)]
 	/// # Four.
@@ -150,20 +109,58 @@ enum SymbolCount {
 /// # Repair Outcome.
 ///
 /// This struct represents the "result" of a repair pass.
-///
-/// TODO: this struct needs to be refactored.
 pub(super) struct Outcome {
-	/// # Saved/Repaired Tracks.
-	pub(super) tracks: SavedRips,
+	/// # Temporary Directory.
+	tmpdir: Option<TempDir>,
 
-	/// # Sample Coverage Details.
-	pub(super) coverage: BTreeMap<u8, Coverage>,
+	/// # List of Repaired Tracks.
+	repaired: TrackNumSet,
+}
 
-	/// # Parity Confidence.
+impl Outcome {
+	/// # New.
 	///
-	/// Note, this likely undercounts the actual CTDB confidence a given track
-	/// will score.
-	pub(super) confidence: u16,
+	/// Initialize a new temporary directory for repair.
+	fn new() -> Option<Self> {
+		let parent = cache_path(CACHE_SCRATCH).ok()?;
+		match tempfile::Builder::new()
+			.prefix(".repair")
+			.tempdir_in(&parent)
+		{
+			Ok(tmpdir) => Some(Self { tmpdir: Some(tmpdir), repaired: TrackNumSet::new() }),
+			Err(e) => {
+				log!(@trace [parent] "Failed to create temporary directory: {e}");
+				None
+			},
+		}
+	}
+
+	/// # Insert Repair.
+	const fn insert_repair(&mut self, track: Track) {
+		self.repaired.insert(track.number());
+	}
+}
+
+impl Outcome {
+	#[must_use]
+	/// # Is Empty?
+	///
+	/// Returns `true` if there are no repairs.
+	pub(super) const fn is_empty(&self) -> bool { self.repaired.is_empty() }
+
+	#[must_use]
+	/// # Repaired Track?
+	///
+	/// Returns `true` if the track was just repaired.
+	pub(super) const fn repaired(&self, track: Track) -> bool {
+		self.repaired.contains(track.number())
+	}
+
+	#[must_use]
+	/// # Track Path.
+	pub(super) fn track_path(&self, track: Track) -> Option<PathBuf> {
+		self.tmpdir.as_ref().map(|v| v.path().join(format!("{}.wav", track.number())))
+	}
 }
 
 
@@ -507,12 +504,12 @@ fn run_inner(
 		);
 	}
 
-	let tracks = output::publish(
+	let res = output::publish(
 		toc,
 		killed,
 		&audio,
 		&repair,
-		window.clone(),
+		window,
 		entry.confidence().get(),
 		mode.refresh,
 	)?;
@@ -523,42 +520,10 @@ fn run_inner(
 		repair.corrections.len().nice_inflect("corrected channel word", "corrected channel words"),
 		repair.offset,
 	);
-	let coverage = track_coverage(toc, opts, &audio, window);
+	// let coverage = track_coverage(toc, opts, &audio, window);
 	session.last_repair = Some((entry.id(), repair));
-	Some(Outcome { tracks, coverage, confidence: entry.confidence().get() })
-}
-
-/// Exclude reachable, uncertain guard samples from the early-stop decision.
-fn track_coverage(toc: &Toc, opts: &RipOptions, audio: &Audio, window: Range<usize>)
--> BTreeMap<u8, Coverage> {
-	let Some(accessible) = super::data::accessible_range(toc, opts.offset()) else { return BTreeMap::new(); };
-	let origin = i32::try_from(toc.audio_leadin_normalized()).expect("disc geometry")
-		* i32::from(SAMPLES_PER_SECTOR);
-	let to_disc = |at| origin + i32::try_from(at).expect("disc geometry");
-	toc.audio_tracks().zip(audio.boundaries.windows(2)).filter_map(|(track, bounds)| {
-		let [start, end] = [bounds[0], bounds[1]];
-		let verified = start.max(window.start)..end.min(window.end);
-		if verified.is_empty() { return None; }
-		let mut needs_reads = false;
-		let mut confirmed = u32::try_from(verified.len()).expect("disc geometry");
-		let (mut likely, mut maybe, mut bad) = (0, 0, 0);
-		for at in (start..verified.start).chain(verified.end..end) {
-			let quality = audio.quality[at];
-			needs_reads |= accessible.contains(&to_disc(at)) && matches!(quality, Quality::Weak | Quality::Erasure);
-			match quality {
-				Quality::Trusted => confirmed += 1,
-				Quality::Likely => likely += 1,
-				Quality::Weak => maybe += 1,
-				Quality::Erasure => bad += 1,
-			}
-		}
-		Some((track.number(), Coverage {
-			track: to_disc(start).max(accessible.start)..to_disc(end).min(accessible.end),
-			verified: to_disc(verified.start)..to_disc(verified.end),
-			needs_reads,
-			quality: super::TrackQuality::from_ctdb(confirmed, likely, maybe, bad),
-		}))
-	}).collect()
+	Some(res)
+	//Some(Outcome { tracks, coverage, confidence: entry.confidence().get() })
 }
 
 /// Evaluate eligible parity records and require agreement on the corrected PCM.

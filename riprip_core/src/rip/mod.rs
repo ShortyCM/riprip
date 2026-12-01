@@ -31,7 +31,6 @@ use crate::{
 	RipState,
 	SavedRips,
 	SECTOR_OVERREAD,
-	SAMPLES_PER_SECTOR,
 	state_path,
 	TrackRange,
 };
@@ -92,6 +91,14 @@ pub(crate) struct Ripper<'a> {
 	/// # Total Sectors (across all passes, plus one)
 	total: NonZeroU32,
 
+	/// # Touched Tracks (Per Session).
+	///
+	/// This holds a list of all the tracks that have a state, basically.
+	touched: TrackNumSet,
+
+	/// # Changed Tracks (Per Pass).
+	changed: TrackNumSet,
+
 	/// # Number of passes actually started.
 	passes_run: u8,
 }
@@ -133,6 +140,8 @@ impl<'a> Ripper<'a> {
 			opts: *opts,
 			tracks,
 			total,
+			touched: TrackNumSet::new(),
+			changed: TrackNumSet::new(),
 			passes_run: 0,
 		})
 	}
@@ -174,9 +183,8 @@ impl<'a> Ripper<'a> {
 
 		// Load a bunch of other stuff!
 		let toc = self.disc.toc();
-		let resume = self.opts.resume();
+		let resume = self.opts.resume(); // Original resume state, for repair.
 		let mut ctdb = ctdb::Session::new(toc, &self.opts);
-		let mut checked_states = false;
 		progress.reset(self.total);
 		progress.set_title(Some(Msg::new(("Initializing", AnsiColor::Misc199), standby_msg())));
 		let mut state = RipState::new(toc, first_track, &self.opts)?;
@@ -192,6 +200,7 @@ impl<'a> Ripper<'a> {
 					state_path(toc, entry.track).is_ok_and(|s| s.is_file())
 				{
 					state.replace(entry.track, &self.opts)?;
+					self.touched.insert(entry.track.number());
 					if entry.preverify(&state, &self.opts)? {
 						let _res = share.progress.push_msg(happy_track_msg(entry.track));
 						progress.increment_n(entry.sectors * u32::from(self.opts.passes()));
@@ -217,12 +226,12 @@ impl<'a> Ripper<'a> {
 				! killed.killed()
 			{
 				self.try_ctdb(session, resume, 0, progress, killed);
-				checked_states = true;
 			}
 
 			// Reset the first track to the one we'll actually be ripping.
 			if let Some(first_track) = self.tracks.values().find(|entry| ! entry.skippable()) {
 				state.replace(first_track.track, &self.opts)?;
+				self.touched.insert(first_track.track.number());
 			}
 			// Nothing? Great!
 			else {
@@ -235,9 +244,10 @@ impl<'a> Ripper<'a> {
 
 		// Loop each pass!
 		for pass in 1..=self.opts.passes() {
-			self.passes_run = pass;
 			// Fire up the log if we're logging.
 			share.log.bump_pass();
+			self.passes_run = pass;
+			self.changed.clear();
 
 			// Bump the pass in our shared data. We can skip the initial cache
 			// bust if this entry is brand new, and we aren't no-resuming or
@@ -249,7 +259,6 @@ impl<'a> Ripper<'a> {
 
 			// Loop each track!
 			for entry in self.tracks.values_mut() {
-				entry.pass_saved = false;
 				// Skip the work if we aborted or already confirmed the track
 				// is complete.
 				if entry.skippable() { continue; }
@@ -262,7 +271,11 @@ impl<'a> Ripper<'a> {
 				if state.track() != entry.track {
 					set_progress_title(progress, entry.track.number(), "Initializing…");
 					state.replace(entry.track, &self.opts)?;
+					self.touched.insert(entry.track.number());
 				}
+
+				// Before hash.
+				let before = if entry.track.is_htoa() { 0 } else { state.pcm_hash() };
 
 				// Rip it! If the result comes back confirmed and we were
 				// planning additional passes, we can increase the progress
@@ -272,14 +285,22 @@ impl<'a> Ripper<'a> {
 					if skip != 0 { progress.increment_n(skip); }
 					let _res = share.progress.push_msg(happy_track_msg(entry.track));
 				}
+
+				// After hash.
+				if ! entry.track.is_htoa() && state.pcm_hash() != before {
+					self.changed.insert(entry.track.number());
+				}
 			}
 
-			if let Some(session) = &mut ctdb && ! killed.killed() {
-				if ! checked_states || self.tracks.values().any(|entry| entry.pass_saved && ! entry.track.is_htoa()) {
-					self.try_ctdb(session, resume, pass, progress, killed);
-					checked_states = true;
-				}
-				if self.tracks.values().all(RipEntry::skippable) { break; }
+			// If any of the track(s) were changed during the pass, and any
+			// remain unverified, give repair a(nother) shot!
+			if
+				! self.changed.is_empty() &&
+				let Some(session) = &mut ctdb &&
+				! killed.killed() &&
+				self.tracks.values().any(|e| ! e.skippable())
+			{
+				self.try_ctdb(session, resume, pass, progress, killed);
 			}
 
 			if pass < self.opts.passes() {
@@ -356,17 +377,17 @@ impl Ripper<'_> {
 		progress: &Progless,
 		killed: KillSwitch,
 	) {
-		let unavailable: TrackNumSet = self.tracks.values()
-			.filter_map(|entry|
-				if entry.state_saved.unwrap_or(resume) { None }
-				else { Some(entry.track.number()) }
+		let unavailable = self.tracks.values()
+			.filter_map(|e|
+				if self.touched.contains(e.track.number()) { None }
+				else { Some(e.track.number()) }
 			)
 			.collect::<TrackNumSet>();
 
 		let refresh = self.tracks.values()
-			.filter_map(|entry|
-				if entry.pass_saved && entry.ctdb_coverage.is_some() {
-					Some(entry.track.number())
+			.filter_map(|e|
+				if self.changed.contains(e.track.number()) {
+					Some(e.track.number())
 				}
 				else { None }
 			)
@@ -375,53 +396,20 @@ impl Ripper<'_> {
 		let toc = self.disc.toc();
 		progress.set_title(Some(Msg::new(("Verifying", AnsiColor::Misc199), "Checking CTDB repair…")));
 
-		let mut outcome = session.check(
+		let res = session.check(
 			toc,
 			&self.opts.with_resume(resume),
 			killed,
 			ctdb::RepairState::new(unavailable, refresh),
 		);
-
-		let passes_left = u32::from(self.opts.passes() - pass);
-		for (&number, entry) in &mut self.tracks {
-			let was_confirmed = entry.quality.1.is_confirmed();
-			let was_skippable = entry.skippable();
-
-			// TODO: this is probably redundant?
-			if let Some((path, ar, ctdb)) = outcome.tracks.remove(&number) {
-				entry.dst = Some(path);
-				entry.ar = ar;
-				entry.ctdb = ctdb;
-			}
-
-			// Update coverage details.
-			if let Some(coverage) = outcome.coverage.remove(&number) {
-				entry.ctdb = Some(outcome.confidence);
-				if ! entry.quality.1.is_confirmed() {
-					entry.quality.1 = coverage.quality;
+		if ! res.is_empty() {
+			let passes_left = u32::from(self.opts.passes().saturating_sub(pass));
+			for entry in self.tracks.values_mut() {
+				if Some(true) == entry.verify_repair(toc, &self.opts, &res) {
+					let _res = progress.push_msg(happy_track_msg(entry.track));
+					log!(@info "Successfully repaired track {:02}!", entry.track.number());
+					progress.increment_n(passes_left * entry.sectors);
 				}
-				entry.ctdb_coverage = Some(coverage);
-				if entry.dst.is_none() {
-					entry.dst = crate::cache::track_path(toc, entry.track).ok();
-				}
-			}
-
-			// Re-re-reverify the (repaired) track, and if it is actually good,
-			// patch the state/entry accordingly to preserve the repair across
-			// re-rips.
-			if
-				! was_confirmed &&
-				entry.ctdb.is_some() &&
-				Some(true) == entry.verify_repair(toc, &self.opts)
-			{
-				let _res = progress.push_msg(happy_track_msg(entry.track));
-				log!(@info "Successfully repaired track {:02}!", entry.track.number());
-				progress.increment_n(passes_left * entry.sectors);
-			}
-
-			// TODO: this shouldn't be reachable, right?
-			else if ! was_skippable && entry.skippable() {
-				progress.increment_n(passes_left * entry.sectors);
 			}
 		}
 	}
@@ -441,7 +429,9 @@ impl Ripper<'_> {
 
 		// Print some words.
 		let ripped = self.tracks.values().filter(|t| t.dst.is_some()).count();
-		let passes = if self.opts.ctdb_repair() { self.passes_run } else { self.opts.passes() };
+		let passes =
+			if self.opts.ctdb_repair() { self.passes_run }
+			else { self.opts.passes() };
 		let elapsed = NiceElapsed::from(self.now.elapsed());
 		Msg::new(("Ripped", AnsiColor::Misc199), format!(
 			"{}, {}, in {elapsed}.",
@@ -630,15 +620,6 @@ struct RipEntry {
 
 	/// # CTDB Confidence.
 	ctdb: Option<u16>,
-
-	/// Result of this run's most recent attempt to save the sample evidence.
-	state_saved: Option<bool>,
-
-	/// Whether this pass saved new evidence for CTDB.
-	pass_saved: bool,
-
-	/// Available guard work after CTDB confirms the covered portion.
-	ctdb_coverage: Option<ctdb::Coverage>,
 }
 
 impl RipEntry {
@@ -679,9 +660,6 @@ impl RipEntry {
 			quality: (quality, quality),
 			ar: None,
 			ctdb: None,
-			state_saved: None,
-			pass_saved: false,
-			ctdb_coverage: None,
 		})
 	}
 }
@@ -725,17 +703,11 @@ impl RipEntry {
 		let rip_rng = state.sector_rip_range();
 
 		for (read_lsn, sector) in state.offset_rip_iter(opts)? {
-			let first = read_lsn * i32::from(SAMPLES_PER_SECTOR) - i32::from(opts.offset().samples());
-			let guard = self.ctdb_coverage.as_ref();
-			let needed = |n| guard.is_none_or(|guard| {
-				guard.needs_sample(first + i32::try_from(n).expect("sample index within a sector"))
-			});
 			// We can skip this block if the user aborted or there's
 			// nothing to refine.
 			if
 				share.killed.killed() ||
-				sector.iter().enumerate().all(|(n, v)| !needed(n) ||
-					(v.is_likely(opts.rereads()) && !(guard.is_some() && matches!(v, crate::RipSample::Lead))))
+				sector.iter().all(|v| v.is_likely(opts.rereads()))
 			{
 				share.progress.increment();
 				continue;
@@ -774,11 +746,8 @@ impl RipEntry {
 				Ok(all_good) => if ! share.killed.killed() {
 					// Patch the data, unless the user just aborted, as that
 					// will probably have messed up the data.
-					for (n, (old, (new, c2_err))) in sector.iter_mut().zip(share.buf.samples()).enumerate() {
-						if needed(n) {
-							if guard.is_some() && matches!(old, crate::RipSample::Lead) { *old = crate::RipSample::Tbd; }
-							old.update(new, c2_err, all_good);
-						}
+					for (old, (new, c2_err)) in sector.iter_mut().zip(share.buf.samples()) {
+						old.update(new, c2_err, all_good);
 					}
 				},
 				// Silently skip generic read errors.
@@ -809,7 +778,7 @@ impl RipEntry {
 		}
 
 		// Reverify if we changed any data, or haven't verified yet.
-		self.quality.1 = self.ctdb_coverage.as_ref().map_or_else(|| state.track_quality(opts), |guard| guard.quality);
+		self.quality.1 = state.track_quality(opts);
 		if self.ar.is_none() || self.ctdb.is_none() || before != state.quick_hash() {
 			self.verify(state, opts, share.progress);
 		}
@@ -823,34 +792,16 @@ impl RipEntry {
 				self.track.number(),
 				"Saving the state…",
 			);
-			let result = state.save_state();
-			self.state_saved = Some(result.is_ok());
-			self.pass_saved = result.is_ok();
+			let _res = state.save_state();
 		}
 
 		// Don't forget to extract the track. Do this after every pass
 		// in case people want to fuck with CUETools immediately.
 		if self.dst.is_none() || changed {
-			self.export_track(state, opts)?;
+			self.dst.replace(state.save_track()?);
 		}
 
 		Ok(self.skippable())
-	}
-
-	/// Prefer an already verified WAV to a resumed, unverified physical export.
-	fn export_track(&mut self, state: &RipState, opts: &RipOptions) -> Result<(), RipRipError> {
-		let path = crate::cache::track_path(state.toc(), self.track)?;
-		if opts.resume() && opts.confidence() > max_confidence(self.ar, self.ctdb) &&
-			let Some(confidence) = ctdb::output::confidence(state.toc(), self.track, &path)
-		{
-			self.ar = None;
-			self.ctdb = Some(confidence);
-			self.dst.replace(path);
-		}
-		else {
-			self.dst.replace(state.save_track()?);
-		}
-		Ok(())
 	}
 
 	/// # Skippable?
@@ -862,9 +813,8 @@ impl RipEntry {
 	/// sector skipping that would normally happen. Aside from avoiding an
 	/// unnecessary loop, this prevents us having to read/decompress/deserialize
 	/// the state data at all.
-	fn skippable(&self) -> bool {
-		self.dst.is_some() && (self.quality.1.is_confirmed() ||
-			self.ctdb_coverage.as_ref().is_some_and(|coverage| ! coverage.needs_reads))
+	const fn skippable(&self) -> bool {
+		self.dst.is_some() && self.quality.1.is_confirmed()
 	}
 
 	/// # Verify Entry.
@@ -916,7 +866,7 @@ impl RipEntry {
 			if opts.confidence() <= max_confidence(self.ar, self.ctdb) {
 				let tmp = TrackQuality::new_confirmed(self.quality.1.total());
 				self.quality = (tmp, tmp);
-				self.export_track(state, opts)?;
+				self.dst.replace(state.save_track()?);
 				return Ok(true);
 			}
 
@@ -932,13 +882,11 @@ impl RipEntry {
 	/// This method loads a `RipState` populated with the (allegedly) repaired
 	/// audio data, replacing the original if the repaired samples verify
 	/// against the AccurateRip/CTDB checksums.
-	///
-	/// Like `Self::preverify` and `Self::verify`, the entry state is updated
-	/// accordingly, but unlike those methods, the track (WAV) is _not_
-	/// re-exported since the repair operation handles that.
-	fn verify_repair(&mut self, toc: &Toc, opts: &RipOptions)
+	fn verify_repair(&mut self, toc: &Toc, opts: &RipOptions, res: &ctdb::Outcome)
 	-> Option<bool> {
-		let state = RipState::from_repair(toc, self.track, opts)?;
+		if self.quality.1.is_confirmed() { return Some(false); }
+
+		let state = RipState::from_repair(toc, self.track, opts, res)?;
 
 		log!(@debug "Checking repair state for track {}.", self.track.number());
 
@@ -946,6 +894,7 @@ impl RipEntry {
 		if opts.confidence() <= max_confidence(self.ar, self.ctdb) {
 			let tmp = TrackQuality::new_confirmed(self.quality.1.total());
 			self.quality = (tmp, tmp);
+			self.dst.replace(state.save_track().ok()?);
 			let _res = state.save_state();
 			Some(true)
 		}
