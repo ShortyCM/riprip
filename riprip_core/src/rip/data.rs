@@ -35,7 +35,7 @@ use std::{
 	range::legacy::Range,
 };
 use super::{
-	ctdb::Outcome,
+	ctdb::RepairResult,
 	OffsetRipIter,
 	sample::RipSector,
 	TrackQuality,
@@ -155,11 +155,10 @@ impl RipState {
 		toc: &Toc,
 		track: Track,
 		opts: &RipOptions,
-		outcome: &Outcome,
+		outcome: &RepairResult,
 	) -> Option<Self> {
 		if ! outcome.repaired(track) { return None; }
 		let src = outcome.track_path(track)?;
-		// let dst = track_path(toc, track).ok()?;
 
 		let mut state = Self::new(
 			toc,
@@ -195,6 +194,16 @@ impl RipState {
 			);
 			Some(state)
 		}
+	}
+
+	#[must_use]
+	/// # Exists?
+	///
+	/// Returns `true` if the state file exists.
+	///
+	/// Note this does not actually check whether or not the state is _valid_.
+	pub(crate) fn exists(toc: &Toc, track: Track) -> bool {
+		state_path(toc, track).is_ok_and(|path| path.is_file())
 	}
 
 	/// # Replace (Track).

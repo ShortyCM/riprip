@@ -2,7 +2,10 @@
 # Rip Rip Hooray: Ripping Options
 */
 
-use cdtoc::TrackNumSet;
+use cdtoc::{
+	Toc,
+	TrackNumSet,
+};
 use crate::{
 	CD_DATA_SIZE,
 	ReadOffset,
@@ -460,6 +463,14 @@ impl RipOptions {
 	get_flag!(resume, FLAG_RESUME, "Resume Previous Rip");
 	get_flag!(sync, FLAG_SYNC, "Subchannel Sync");
 	get_flag!(verbose, FLAG_VERBOSE, "Verbose (Log) Mode");
+
+	#[must_use]
+	/// # All Tracks?
+	///
+	/// Returns `true` if the full album is up for rip.
+	pub const fn all_tracks(&self, toc: &Toc) -> bool {
+		TrackNumSet::eq(&self.tracks, &TrackNumSet::from_toc(toc, true))
+	}
 
 	#[must_use]
 	/// # Cache Size.

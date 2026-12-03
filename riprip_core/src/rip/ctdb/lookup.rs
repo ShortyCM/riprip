@@ -310,7 +310,7 @@ mod tests {
 				flags[frame] = Quality::Weak;
 			}
 			damaged[2 * (split + 127)] ^= 0x080d;
-			let snapshot = Snapshot::new(
+			let snapshot = Snapshot::<'_, {STRIDE as u16}, STRIDE>::new(
 				geometry,
 				&damaged,
 				&flags,
@@ -320,8 +320,10 @@ mod tests {
 				.expect("test snapshot");
 			let repair = snapshot.find(&entry, &parity, kill_switch())
 				.expect("verified reconstruction");
-			assert_eq!(repair.offset, offset, "pressing offset");
-			for (word, delta) in repair.corrections { damaged[word] ^= delta; }
+			assert_eq!(repair.offset(), offset, "pressing offset");
+			for (word, delta) in repair.corrections().iter().copied() {
+				damaged[word] ^= delta;
+			}
 			assert!(bytes(&damaged) == bytes(&original), "PCM is byte-for-byte identical");
 		}
 	}
@@ -348,7 +350,7 @@ mod tests {
 				damaged[frame * 2] ^= 0xb351;
 				if i < erasures { flags[frame] = Quality::Erasure; }
 			}
-			let snapshot = Snapshot::new(
+			let snapshot = Snapshot::<'_, {STRIDE as u16}, STRIDE>::new(
 				geometry,
 				&damaged,
 				&flags,
@@ -362,7 +364,9 @@ mod tests {
 				"{errors} errors and {erasures} erasures",
 			);
 			if let Ok(repair) = repair {
-				for (word, delta) in repair.corrections { damaged[word] ^= delta; }
+				for (word, delta) in repair.corrections().iter().copied() {
+					damaged[word] ^= delta;
+				}
 				assert!(
 					bytes(&damaged) == bytes(&original),
 					"PCM is byte-for-byte identical",
@@ -384,14 +388,14 @@ mod tests {
 		flags[0] = Quality::Erasure;
 		flags[52] = Quality::Trusted;
 		let mut entry = record(&original, geometry, 0, 251);
-		let snapshot = Snapshot::new(geometry, &damaged, &flags, SymbolCount::Eight, kill_switch())
+		let snapshot = Snapshot::<'_, 26, 26>::new(geometry, &damaged, &flags, SymbolCount::Eight, kill_switch())
 			.expect("test snapshot");
 		assert!(
 			snapshot.find(&entry, &parity, kill_switch()).is_err(),
 			"preserve verified PCM",
 		);
 		flags[52] = Quality::Erasure;
-		let snapshot = Snapshot::new(geometry, &damaged, &flags, SymbolCount::Eight, kill_switch())
+		let snapshot = Snapshot::<'_, 26, 26>::new(geometry, &damaged, &flags, SymbolCount::Eight, kill_switch())
 			.expect("test snapshot");
 		entry.disc_checksum ^= 1;
 		assert_eq!(
@@ -408,7 +412,7 @@ mod tests {
 		);
 		entry.checks[0].1 ^= 1;
 		let repair = snapshot.find(&entry, &parity, kill_switch()).expect("correct CRCs");
-		assert_eq!(repair.corrections, [(105, 1)], "do not change unprotected PCM");
+		assert_eq!(repair.corrections(), [(105, 1)], "do not change unprotected PCM");
 	}
 
 	#[test]
@@ -439,10 +443,12 @@ mod tests {
 		damaged[lane_frame(1) * 2] ^= generator[1];
 		flags[lane_frame(2)] = Quality::Erasure;
 		flags[lane_frame(3)] = Quality::Erasure;
-		let snapshot = Snapshot::new(geometry, &damaged, &flags, SymbolCount::Four, kill_switch()).unwrap();
+		let snapshot = Snapshot::<'_, {STRIDE as u16}, STRIDE>::new(geometry, &damaged, &flags, SymbolCount::Four, kill_switch()).unwrap();
 		let repair = snapshot.find(&entry, &parity, kill_switch())
 			.expect("CRC selects the actual repair");
-		for (at, delta) in repair.corrections { damaged[at] ^= delta; }
+		for (at, delta) in repair.corrections().iter().copied() {
+			damaged[at] ^= delta;
+		}
 		assert_eq!(
 			bytes(&damaged),
 			bytes(&original),
@@ -469,7 +475,7 @@ mod tests {
 		let quality = vec![Quality::Likely; 260];
 		let entry = record(&original, geometry, 0, 130);
 		let parity = reference(&original, geometry, 0, 4);
-		let snapshot = Snapshot::new(geometry, &damaged, &quality, SymbolCount::Four, kill_switch())
+		let snapshot = Snapshot::<'_, 10, 10>::new(geometry, &damaged, &quality, SymbolCount::Four, kill_switch())
 			.expect("test snapshot");
 		assert_eq!(
 			snapshot.find(&entry, &parity, kill_switch()).err(),

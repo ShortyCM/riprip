@@ -3,7 +3,6 @@
 */
 
 mod lookup;
-pub(super) mod output;
 mod repair;
 mod rs;
 
@@ -14,11 +13,11 @@ use crate::{
 	CACHE_SCRATCH,
 	KillSwitch,
 	macros::log,
+	track_path,
 	RipOptions,
 	RipSample,
 	RipState,
 	SAMPLES_PER_SECTOR,
-	state_path,
 };
 use cdtoc::{
 	Toc,
@@ -38,8 +37,13 @@ use repair::{
 	unchanged_crcs,
 };
 use std::{
+	fs::File,
+	range::legacy::Range,
 	num::NonZeroU16,
-	path::PathBuf,
+	path::{
+		Path,
+		PathBuf,
+	},
 };
 use super::verify_track;
 use tempfile::TempDir;
@@ -53,63 +57,11 @@ const STRIDE:  NonZeroU16 = cdtoc::CtdbParitySettings::STRIDE;
 
 
 
-#[derive(Clone, Copy)]
-/// # Repair State.
-///
-/// This struct holds two track lists for determining repair eligibility.
-pub(super) struct RepairState {
-	/// # Tracks w/o State Files.
-	unavailable: TrackNumSet,
-
-	/// # Changed Tracks.
-	refresh: TrackNumSet,
-}
-
-impl RepairState {
-	#[must_use]
-	/// # New Instance.
-	pub(super) const fn new(unavailable: TrackNumSet, refresh: TrackNumSet) -> Self {
-		Self { unavailable, refresh }
-	}
-
-	#[must_use]
-	/// # Try to Repair Track?
-	///
-	/// Returns `true` if the track state is available and we're either
-	/// resuming a rip or including this track specifically.
-	const fn allows(&self, track: Track, opts: &RipOptions) -> bool {
-		! self.unavailable.contains(track.number()) &&
-		(opts.resume() || opts.tracks().contains(track.number()))
-	}
-}
-
-
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-/// # Symbol Count.
-///
-/// This enum represents the two possible "npar" sizes supported by repair,
-/// plus a third used only by some deconstructed unit tests.
-enum SymbolCount {
-	#[cfg(test)]
-	/// # Four.
-	Four = 4,
-
-	/// # Eight.
-	Eight = 8,
-
-	/// # Sixteen.
-	Sixteen = 16,
-}
-
-
-
 #[derive(Default)]
 /// # Repair Outcome.
 ///
 /// This struct represents the "result" of a repair pass.
-pub(super) struct Outcome {
+pub(super) struct RepairResult {
 	/// # Temporary Directory.
 	tmpdir: Option<TempDir>,
 
@@ -117,22 +69,80 @@ pub(super) struct Outcome {
 	repaired: TrackNumSet,
 }
 
-impl Outcome {
+impl RepairResult {
+	#[must_use]
 	/// # New.
 	///
 	/// Initialize a new temporary directory for repair.
-	fn new() -> Option<Self> {
+	fn new(
+		toc: &Toc,
+		killed: KillSwitch,
+		audio: &Audio,
+		repair: &Repair,
+		window: Range<usize>,
+		refresh: TrackNumSet,
+	) -> Option<Self> {
 		let parent = cache_path(CACHE_SCRATCH).ok()?;
-		match tempfile::Builder::new()
+		let mut res = match tempfile::Builder::new()
 			.prefix(".repair")
 			.tempdir_in(&parent)
 		{
-			Ok(tmpdir) => Some(Self { tmpdir: Some(tmpdir), repaired: TrackNumSet::new() }),
+			Ok(tmpdir) => Self { tmpdir: Some(tmpdir), repaired: TrackNumSet::new() },
 			Err(e) => {
 				log!(@trace [parent] "Failed to create temporary directory: {e}");
-				None
+				return None;
 			},
+		};
+
+		let mut patches = repair.corrections().iter().peekable();
+		for (idx, track) in toc.audio_tracks().enumerate() {
+			if killed.killed() || audio.boundaries.len() <= idx { return None; }
+
+			let start = audio.boundaries[idx];
+			let end = audio.boundaries[idx + 1];
+
+			// Skip existing exports already matching the "repaired" state.
+			let changed =
+				refresh.contains(track.number()) ||
+				patches.peek().is_some_and(|&&(at, _)| at < end * 2) ||
+				audio.overlap_changes.get(audio.overlap_changes.partition_point(|&at| at < start))
+					.is_some_and(|&at| at < end);
+			let covered = start.max(window.start)..end.min(window.end);
+			if covered.is_empty() { continue; }
+			if
+				! changed &&
+				{
+					let source = &audio.pcm[2 * covered.start..2 * covered.end];
+					track_path(toc, track).is_ok_and(
+						|v| matches_wave(&v, end - start, covered.start - start, source).unwrap_or(false)
+					)
+				}
+			{ continue; }
+
+			// Generate and save a repaired wave file.
+			let src = res.track_path(track)?;
+			let frames = audio.pcm[2 * start..2 * end].as_chunks::<2>().0
+				.iter()
+				.enumerate()
+				.map(|(i, words)| {
+					let mut frame = *words;
+					for (channel, word) in frame.iter_mut().enumerate() {
+						if let Some(next_patch) = patches.next_if(|&&(at, _)| at == 2 * (start + i) + channel) {
+							*word ^= next_patch.1;
+						}
+					}
+					pcm_frame(frame)
+				});
+			crate::rip::data::write_wave(&src, frames).ok()?;
+			res.insert_repair(track);
 		}
+
+		// Return it if we got it!
+		if res.is_empty() {
+			log!(@trace "No tracks needed to be repaired.");
+			None
+		}
+		else { Some(res) }
 	}
 
 	/// # Insert Repair.
@@ -141,7 +151,7 @@ impl Outcome {
 	}
 }
 
-impl Outcome {
+impl RepairResult {
 	#[must_use]
 	/// # Is Empty?
 	///
@@ -169,15 +179,13 @@ impl Outcome {
 ///
 /// This struct is used to hold the general repair/parity-related details for
 /// the duration of the rip session.
-pub(super) struct Session {
+pub(super) struct RepairSession {
 	/// # CTDB Entries w/ Parity.
 	entries: Vec<Entry>,
 
 	/// # Max Roots.
 	///
 	/// The largest symbol count among the entries.
-	///
-	/// TODO: this should probably be just come from the current `Entry`.
 	max_roots: SymbolCount,
 
 	/// # Last Repair Details.
@@ -187,7 +195,7 @@ pub(super) struct Session {
 	last_repair: Option<(u64, Repair)>,
 }
 
-impl Session {
+impl RepairSession {
 	#[expect(clippy::option_if_let_else, reason = "Absolutely not. Haha.")]
 	/// # New Instance.
 	///
@@ -238,6 +246,8 @@ impl Session {
 		}
 	}
 
+	#[expect(clippy::cast_possible_truncation, reason = "False positive.")]
+	#[must_use]
 	/// # Attempt Repair.
 	///
 	/// Validate and publish the currently saved evidence, if possible.
@@ -246,10 +256,72 @@ impl Session {
 		toc: &Toc,
 		opts: &RipOptions,
 		killed: KillSwitch,
-		mode: RepairState,
-	) -> Outcome {
-		if killed.killed() { return Outcome::default(); }
-		run_inner(self, toc, opts, killed, mode).unwrap_or_default()
+		refresh: TrackNumSet,
+	) -> Option<RepairResult> {
+		let frames = toc.duration().samples() as usize;
+		let Some(geometry) = Geometry::new(frames) else {
+			log!(@trace [frames] "Unsupported repair geometry length.");
+			return None;
+		};
+		let entries = self.entries.as_slice();
+
+		let audio = Audio::load(toc, opts, frames, killed)?;
+		let previous = self.last_repair.as_ref().and_then(|(id, repair)| {
+			let entry = entries.iter().find(|entry| entry.id() == *id)?;
+			let window = geometry.window(repair.offset());
+			(
+				checksum(&audio.pcm, window.clone(), repair.corrections()) == entry.disc_checksum() &&
+				matches_tracks(&audio.pcm, entry, window, repair.offset(), repair.corrections())
+			)
+				.then(|| (entry, repair.clone()))
+		});
+		let (entry, repair) =
+			if let Some(candidate) = previous { candidate }
+			else {
+				let crcs = unchanged_crcs(&audio.pcm, geometry, killed);
+				let already_verified = crcs.iter().find_map(|&(offset, crc)| {
+					entries.iter().find_map(|e|
+						if
+							e.disc_checksum() == crc &&
+							matches_tracks(&audio.pcm, e, geometry.window(offset), offset, &[])
+						{
+							Some((offset, e))
+						}
+						else { None }
+					)
+				});
+				if let Some((offset, entry)) = already_verified {
+					(entry, Repair::new(offset))
+				}
+				else {
+					Snapshot::new(
+						geometry,
+						&audio.pcm,
+						&audio.quality,
+						self.max_roots(),
+						killed,
+					)
+						.and_then(|snapshot| find_repair(&snapshot, entries, killed))?
+				}
+			};
+
+		let res = RepairResult::new(
+			toc,
+			killed,
+			&audio,
+			&repair,
+			geometry.window(repair.offset()),
+			refresh,
+		)?;
+
+		log!(
+			@trace
+			"CTDB repair verified {} at offset {:+} frames.",
+			repair.corrections().len().nice_inflect("corrected channel word", "corrected channel words"),
+			repair.offset(),
+		);
+		self.last_repair = Some((entry.id(), repair));
+		Some(res)
 	}
 
 	#[must_use]
@@ -262,84 +334,80 @@ impl Session {
 
 
 
-/// One consistent, contiguous audio image from the saved track states.
+/// # Audio Image.
+///
+/// This struct holds one consistent, contiguous audio image from the saved
+/// track states.
 struct Audio {
-	/// Interleaved 16-bit left and right audio words.
+	/// # Interleaved 16-bit Left/Right Audio Words.
 	pcm: Vec<u16>,
 
-	/// Recovery evidence for each stereo frame.
+	/// # Recovery Evidence for Each Stereo Frame.
 	quality: Vec<Quality>,
 
-	/// Starts of the local tracks, followed by audio lead-out.
+	/// # Starts of the Local Tracks.
+	///
+	/// The audio leadout is stored at the end.
 	boundaries: Vec<usize>,
 
-	/// Audio tracks with no saved evidence.
-	missing: usize,
-
-	/// Positions restored using agreeing overreads from adjacent tracks.
+	/// # Positions Restored From Adjacent Track Reads.
 	overlap_changes: Vec<usize>,
 }
 
 impl Audio {
-	#[expect(clippy::too_many_lines, reason = "TODO.")]
-	/// Assemble INDEX 01 through audio lead-out. RipState has already applied
-	/// the drive offset. For unread boundaries, reuse strong adjacent overreads.
+	#[expect(clippy::cast_possible_truncation, reason = "False positive.")]
+	#[must_use]
+	/// # New Instance.
+	///
+	/// Assemble INDEX 01 through audio lead-out. (RipState has already applied
+	/// the drive offset.) For unread boundaries, reuse strong adjacent
+	/// overreads.
 	fn load(
 		toc: &Toc,
 		opts: &RipOptions,
-		lengths: &[usize],
-		mode: RepairState,
+		frames: usize,
 		killed: KillSwitch,
 	) -> Option<Self> {
-		let frames = lengths.iter().sum();
 		let mut pcm = Vec::new();
-		let mut quality = Vec::new();
-
 		if pcm.try_reserve_exact(2 * frames).is_err() {
 			let capacity = 2 * frames;
-			log!(@trace [capacity] "CTDB Repair: failed to reserve memory for PCM data.");
-			return None;
-		}
-		if quality.try_reserve_exact(frames).is_err() {
-			let capacity = 2 * frames;
-			log!(@trace [capacity] "CTDB Repair: failed to reserve memory for quality data.");
+			log!(@trace [capacity] "Failed to reserve memory for PCM repair data.");
 			return None;
 		}
 
-		let mut boundaries = Vec::with_capacity(lengths.len() + 1);
-		let mut missing = 0;
+		let mut quality = Vec::new();
+		if quality.try_reserve_exact(frames).is_err() {
+			let capacity = 2 * frames;
+			log!(@trace [capacity] "Failed to reserve memory for quality repair data.");
+			return None;
+		}
+
+		let mut boundaries = Vec::with_capacity(toc.audio_len() + 1);
 		let mut overlaps = Vec::new();
-		let rereads = opts.rereads();
 		let trim_end = usize::from(STRIDE.get()) + frames % usize::from(STRIDE.get());
 		let min_conf = opts.confidence();
 
-		for (idx, (track, &len)) in toc.audio_tracks().zip(lengths).enumerate() {
+		for (idx, track) in toc.audio_tracks().enumerate() {
 			if killed.killed() { return None; }
 
+			let len = track.duration().samples() as usize;
 			let start = quality.len();
 			boundaries.push(start);
 
-			let state =
-				if mode.allows(track, opts) {
-					RipState::new(
-						toc,
-						track,
-						&opts.with_resume(true).with_reset(false),
-					).ok()?
-				}
-				else {
-					missing += 1;
-					pcm.resize(pcm.len() + 2 * len, 0);
-					quality.resize(start + len, Quality::Erasure);
-					continue;
-				};
+			let state = RipState::new(
+				toc,
+				track,
+				&opts.with_resume(true).with_reset(false),
+			).ok()?;
 
 			let samples = state.track_slice();
+
+			// This should never happen.
 			if samples.len() != len {
 				std::hint::cold_path();
 				log!(
 					@trace [track.number()]
-					"CTDB Repair: saved track sample length ({}) differs from TOC ({len}).",
+					"Bug: state sample length ({}) differs from TOC ({len}); aborting repair.",
 					samples.len(),
 				);
 				return None;
@@ -354,18 +422,18 @@ impl Audio {
 				let ar_margin = 5 * usize::from(SAMPLES_PER_SECTOR) + 1;
 				let in_ar =
 					(idx != 0 || at >= ar_margin) &&
-					(idx + 1 != lengths.len() || at + ar_margin < len);
+					(idx + 1 != toc.audio_len() || at + ar_margin < len);
 				let ctdb_left =
 					if idx == 0 { usize::from(STRIDE.get()) * 2 }
 					else { usize::from(STRIDE.get()) };
 				let ctdb_right =
-					if idx + 1 == lengths.len() { trim_end + usize::from(STRIDE.get()) }
+					if idx + 1 == toc.audio_len() { trim_end + usize::from(STRIDE.get()) }
 					else { usize::from(STRIDE.get()) };
 				let in_ctdb = at >= ctdb_left && at + ctdb_right < len;
 				quality.push(
 					if (trusted_ar && in_ar) || (trusted_ctdb && in_ctdb) { Quality::Trusted }
 					else if sample.is_bad() || matches!(sample, RipSample::Lead) { Quality::Erasure }
-					else if sample.is_likely(rereads) { Quality::Likely }
+					else if sample.is_likely(opts.rereads()) { Quality::Likely }
 					else { Quality::Weak }
 				);
 			}
@@ -379,7 +447,7 @@ impl Audio {
 				if
 					let Some(frame) = (start + at).checked_sub(padding) &&
 					frame < frames &&
-					matches!(sample, RipSample::Maybe(_)) && sample.is_likely(rereads)
+					matches!(sample, RipSample::Maybe(_)) && sample.is_likely(opts.rereads())
 				{
 					overlaps.push((frame, sample.as_array()));
 				}
@@ -387,145 +455,42 @@ impl Audio {
 		}
 		boundaries.push(quality.len());
 
-		let mut overlap_changes = Vec::new();
-		overlaps.sort_unstable_by_key(|&(frame, _)| frame);
-		for candidates in overlaps.chunk_by(|a, b| a.0 == b.0) {
-			let (frame, bytes) = candidates[0];
-			// Keep alternate reads inside the region every supported
-			// alignment can verify before exporting the reconstructed copy.
-			if
-				frame >= 2 * usize::from(STRIDE.get()) &&
-				frame + trim_end + usize::from(STRIDE.get()) < frames &&
-				quality[frame] == Quality::Erasure &&
-				candidates.iter().all(|&(_, x)| x == bytes)
-			{
-				if pcm_frame([pcm[2 * frame], pcm[2 * frame + 1]]) != bytes {
-					overlap_changes.push(frame);
-				}
-				pcm[2 * frame] = u16::from_le_bytes([bytes[0], bytes[1]]);
-				pcm[2 * frame + 1] = u16::from_le_bytes([bytes[2], bytes[3]]);
-				quality[frame] = Quality::Likely;
-			}
-		}
+		let overlap_changes = overlap_changes(
+			frames,
+			trim_end,
+			overlaps,
+			&mut pcm,
+			&mut quality,
+		)?;
 
-		Some(Self { pcm, quality, boundaries, missing, overlap_changes })
+		Some(Self { pcm, quality, boundaries, overlap_changes })
 	}
 }
 
 
 
-#[expect(clippy::cast_possible_truncation, reason = "False positive.")]
-/// Install a unique verified repair at the normal rip paths.
-fn run_inner(
-	session: &mut Session,
-	toc: &Toc,
-	opts: &RipOptions,
-	killed: KillSwitch,
-	mode: RepairState,
-) -> Option<Outcome> {
-	let lengths: Vec<usize> = toc.audio_tracks()
-		.map(|track| track.duration().samples() as usize)
-		.collect();
-	let frames = toc.duration().samples() as usize;
-	let Some(geometry) = Geometry::new(frames) else {
-		log!(@trace [frames] "CTDB Repair: unsupported Geometry length.");
-		return None;
-	};
-	let entries = session.entries.as_slice();
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+/// # Symbol Count.
+///
+/// This enum represents the two possible "npar" sizes supported by repair,
+/// plus a third used only by some deconstructed unit tests.
+enum SymbolCount {
+	#[cfg(test)]
+	/// # Four.
+	Four = 4,
 
-	if ! toc.audio_tracks().any(|track|
-		mode.allows(track, opts) &&
-		state_path(toc, track).is_ok_and(|path| path.is_file())
-	) {
-		log!(@trace "CTDB Repair: no saved audio to assess.");
-		return None;
-	}
+	/// # Eight.
+	Eight = 8,
 
-	let audio = Audio::load(toc, opts, &lengths, mode, killed)?;
-	if audio.missing != 0 {
-		log!(
-			@trace
-			"CTDB Repair: {} no saved state.",
-			audio.missing.nice_inflect("audio track has", "audio tracks have"),
-		);
-	}
-
-	let previous = session.last_repair.as_ref().and_then(|(id, repair)| {
-		let entry = entries.iter().find(|entry| entry.id() == *id)?;
-		let window = geometry.window(repair.offset);
-		(
-			checksum(&audio.pcm, window.clone(), &repair.corrections) == entry.disc_checksum() &&
-			matches_tracks(&audio.pcm, entry, window, repair.offset, &repair.corrections)
-		)
-			.then(|| (entry, repair.clone()))
-	});
-	let (entry, repair) =
-		if let Some(candidate) = previous { candidate }
-		else {
-			let crcs = unchanged_crcs(&audio.pcm, geometry, killed);
-			let already_verified = crcs.iter().find_map(|&(offset, crc)| {
-				entries.iter().find_map(|e|
-					if
-						e.disc_checksum() == crc &&
-						matches_tracks(&audio.pcm, e, geometry.window(offset), offset, &[])
-					{
-						Some((offset, e))
-					}
-					else { None }
-				)
-			});
-			if let Some((offset, entry)) = already_verified {
-				(entry, Repair { offset, corrections: Vec::new() })
-			}
-			else {
-				let snapshot = Snapshot::new(
-					geometry,
-					&audio.pcm,
-					&audio.quality,
-					session.max_roots(),
-					killed,
-				)?;
-				if let Some(candidate) = find_repair(&snapshot, entries, killed) {
-					candidate
-				}
-				else { return Some(Outcome::default()); }
-			}
-		};
-	let window = geometry.window(repair.offset);
-	let outside = audio.quality[..window.start].iter()
-		.chain(&audio.quality[window.end..])
-		.filter(|&&q| matches!(q, Quality::Weak | Quality::Erasure))
-		.count();
-	if outside != 0 {
-		log!(
-			@trace
-			"CTDB Repair: {} lie outside verified coverage.",
-			outside.nice_inflect("uncertain stereo frame", "uncertain stereo frames"),
-		);
-	}
-
-	let res = output::publish(
-		toc,
-		killed,
-		&audio,
-		&repair,
-		window,
-		entry.confidence().get(),
-		mode.refresh,
-	)?;
-
-	log!(
-		@trace
-		"CTDB Repair: verified {} at offset {:+} frames.",
-		repair.corrections.len().nice_inflect("corrected channel word", "corrected channel words"),
-		repair.offset,
-	);
-	// let coverage = track_coverage(toc, opts, &audio, window);
-	session.last_repair = Some((entry.id(), repair));
-	Some(res)
-	//Some(Outcome { tracks, coverage, confidence: entry.confidence().get() })
+	/// # Sixteen.
+	Sixteen = 16,
 }
 
+
+
+/// # Find Repair.
+///
 /// Evaluate eligible parity records and require agreement on the corrected PCM.
 fn find_repair<'a>(
 	snapshot: &Snapshot<'_>,
@@ -547,10 +512,10 @@ fn find_repair<'a>(
 			},
 		};
 
-		if repair.corrections.is_empty() { return Some((entry, repair)); }
+		if repair.corrections().is_empty() { return Some((entry, repair)); }
 
 		if let Some((_, current)) = &verified {
-			ambiguous |= current.corrections != repair.corrections;
+			ambiguous |= current.corrections() != repair.corrections();
 		}
 		else { verified = Some((entry, repair)); }
 	}
@@ -563,7 +528,90 @@ fn find_repair<'a>(
 	verified
 }
 
-/// Encode one stereo frame in WAV byte order.
+/// # Matches WAV?
+///
+/// Confirm a retained WAV contains the verified slice before skipping its
+/// reads.
+fn matches_wave(path: &Path, frames: usize, start: usize, pcm: &[u16]) -> Option<bool> {
+	use crate::rip::data::WAVE_HEADER;
+	use std::io::{
+		Read,
+		Seek,
+		SeekFrom,
+	};
+
+	let mut wav = File::open(path).ok()?;
+
+	// Parse the header.
+	let mut header = [0; WAVE_HEADER.len()];
+	wav.read_exact(&mut header).ok()?;
+	let data_len = u32::try_from(frames * 4).ok()?;
+	if header[..4] != WAVE_HEADER[..4] || header[8..40] != WAVE_HEADER[8..40] ||
+		header[40..] != data_len.to_le_bytes() ||
+		wav.metadata().ok()?.len() != u64::from(data_len) + header.len() as u64
+	{
+		return Some(false);
+	}
+
+	// Seek to the start of the data.
+	i64::try_from(start * 4)
+		.ok()
+		.and_then(|v| wav.seek(SeekFrom::Current(v)).ok())?;
+
+	// Double-check the data matches what we're expecting!
+	let mut bytes = [0; 16_384];
+	for block in pcm.chunks(bytes.len() / 2) {
+		let bytes = &mut bytes[..block.len() * 2];
+		wav.read_exact(bytes).ok()?;
+		if ! bytes.as_chunks::<2>().0.iter().zip(block).all(|(&got, &word)| got == word.to_le_bytes()) {
+			return Some(false);
+		}
+	}
+
+	Some(true)
+}
+
+#[must_use]
+/// # Audio Overlap Changes.
+///
+/// Calculate the overlap changes for the audio, tweaking PCM and quality
+/// assessments accordingly.
+fn overlap_changes(
+	frames: usize,
+	trim_end: usize,
+	mut overlaps: Vec<(usize, [u8; 4])>,
+	pcm: &mut [u16],
+	quality: &mut [Quality],
+) -> Option<Vec<usize>> {
+	let mut overlap_changes = Vec::new();
+	overlaps.sort_unstable_by_key(|&(frame, _)| frame);
+
+	for candidates in overlaps.chunk_by(|a, b| a.0 == b.0) {
+		let (frame, bytes) = candidates[0];
+
+		// Keep alternate reads inside the region every supported
+		// alignment can verify before exporting the reconstructed copy.
+		if
+			frame >= 2 * usize::from(STRIDE.get()) &&
+			frame + trim_end + usize::from(STRIDE.get()) < frames &&
+			matches!(quality.get(frame).copied(), Some(Quality::Erasure)) &&
+			candidates.iter().all(|&(_, x)| x == bytes)
+		{
+			if 2 * frame + 1 < pcm.len() { return None; }
+			if pcm_frame([pcm[2 * frame], pcm[2 * frame + 1]]) != bytes {
+				overlap_changes.push(frame);
+			}
+			pcm[2 * frame] = u16::from_le_bytes([bytes[0], bytes[1]]);
+			pcm[2 * frame + 1] = u16::from_le_bytes([bytes[2], bytes[3]]);
+			quality[frame] = Quality::Likely;
+		}
+	}
+
+	Some(overlap_changes)
+}
+
+#[must_use]
+/// # Convert Stereo Frame to PCM Bytes.
 const fn pcm_frame(words: [u16; 2]) -> [u8; 4] {
 	let [a, b] = words[0].to_le_bytes();
 	let [c, d] = words[1].to_le_bytes();

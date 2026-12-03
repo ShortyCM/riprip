@@ -50,7 +50,7 @@ description = "Do not try to read/parse CD-Text, MCN, and track ISRC metadata fr
 
 [[package.metadata.bashman.switches]]
 long = "--no-ctdb-repair"
-description = "Do not try to correct complete-but-inaccurate rips using parity data from the CUETools database."
+description = "Do not try to correct complete-but-inaccurate rips using parity data from the CUETools database. Only applies when ripping the full disc."
 
 [[package.metadata.bashman.switches]]
 long = "--no-resume"

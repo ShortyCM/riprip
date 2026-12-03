@@ -31,8 +31,11 @@ use crate::{
 	RipState,
 	SavedRips,
 	SECTOR_OVERREAD,
-	state_path,
 	TrackRange,
+};
+use ctdb::{
+	RepairResult,
+	RepairSession,
 };
 use dactyl::{
 	NiceElapsed,
@@ -91,11 +94,6 @@ pub(crate) struct Ripper<'a> {
 	/// # Total Sectors (across all passes, plus one)
 	total: NonZeroU32,
 
-	/// # Touched Tracks (Per Session).
-	///
-	/// This holds a list of all the tracks that have a state, basically.
-	touched: TrackNumSet,
-
 	/// # Changed Tracks (Per Pass).
 	changed: TrackNumSet,
 
@@ -140,7 +138,6 @@ impl<'a> Ripper<'a> {
 			opts: *opts,
 			tracks,
 			total,
-			touched: TrackNumSet::new(),
 			changed: TrackNumSet::new(),
 			passes_run: 0,
 		})
@@ -183,8 +180,9 @@ impl<'a> Ripper<'a> {
 
 		// Load a bunch of other stuff!
 		let toc = self.disc.toc();
-		let resume = self.opts.resume(); // Original resume state, for repair.
-		let mut ctdb = ctdb::Session::new(toc, &self.opts);
+		let mut ctdb =
+			if self.all_tracks() { RepairSession::new(toc, &self.opts) }
+			else { None };
 		progress.reset(self.total);
 		progress.set_title(Some(Msg::new(("Initializing", AnsiColor::Misc199), standby_msg())));
 		let mut state = RipState::new(toc, first_track, &self.opts)?;
@@ -193,45 +191,29 @@ impl<'a> Ripper<'a> {
 		// Before we run through the passes, let's set up the initial quality,
 		// etc. But only if we're resuming.
 		if self.opts.resume() {
-			let mut verified = 0;
-			for entry in self.tracks.values_mut() {
-				if
-					! killed.killed() &&
-					state_path(toc, entry.track).is_ok_and(|s| s.is_file())
-				{
-					state.replace(entry.track, &self.opts)?;
-					self.touched.insert(entry.track.number());
-					if entry.preverify(&state, &self.opts)? {
-						let _res = share.progress.push_msg(happy_track_msg(entry.track));
-						progress.increment_n(entry.sectors * u32::from(self.opts.passes()));
-						verified += 1;
-					}
-				}
+			// Verify existing rips so we can check them off the list.
+			let (verified, missing) = self.preverify(
+				toc,
+				&mut state,
+				&mut share,
+				progress,
+				killed,
+			)?;
 
-				progress.increment();
-			}
-
-			// Disable the count-resetting option; that will have triggered
-			// during this pass if applicable.
-			self.opts = self.opts.with_reset(false);
-
-			// If one or more of the to-rip tracks aren't already verified,
-			// and *all* tracks have had at least one previous rip pass, give
-			// CTDB repair a shot to see if we can moot or shrink the upcoming
-			// rip pass(es).
+			// If any of the to-rip tracks are unverified and we've already
+			// got state data for the whole album, give repair a go to see if
+			// we can't jump straight to the end!
 			if
+				missing == 0 &&
 				let Some(session) = &mut ctdb &&
-				verified < self.tracks.len() &&
-				toc.audio_tracks().all(|track| state_path(toc, track).is_ok_and(|path| path.is_file())) &&
-				! killed.killed()
+				usize::from(verified) < self.tracks.len()
 			{
-				self.try_ctdb(session, resume, 0, progress, killed);
+				self.try_ctdb(session, progress, killed);
 			}
 
 			// Reset the first track to the one we'll actually be ripping.
 			if let Some(first_track) = self.tracks.values().find(|entry| ! entry.skippable()) {
 				state.replace(first_track.track, &self.opts)?;
-				self.touched.insert(first_track.track.number());
 			}
 			// Nothing? Great!
 			else {
@@ -271,7 +253,6 @@ impl<'a> Ripper<'a> {
 				if state.track() != entry.track {
 					set_progress_title(progress, entry.track.number(), "Initializing…");
 					state.replace(entry.track, &self.opts)?;
-					self.touched.insert(entry.track.number());
 				}
 
 				// Before hash.
@@ -297,24 +278,22 @@ impl<'a> Ripper<'a> {
 			if
 				! self.changed.is_empty() &&
 				let Some(session) = &mut ctdb &&
-				! killed.killed() &&
 				self.tracks.values().any(|e| ! e.skippable())
 			{
-				self.try_ctdb(session, resume, pass, progress, killed);
+				self.try_ctdb(session, progress, killed);
 			}
 
-			if pass < self.opts.passes() {
-				// Flip the read order for next time?
-				if self.opts.flip_flop() {
-					let next =
-						if self.opts.backwards() { "forwards" }
-						else { "backwards" };
-					log!(@trace [next] "Flipping read order for next pass.");
-					self.opts = self.opts.with_backwards(! self.opts.backwards());
-				}
+			// Flip the read order for next time?
+			if pass < self.opts.passes() && self.opts.flip_flop() {
+				let next =
+					if self.opts.backwards() { "forwards" }
+					else { "backwards" };
+				log!(@trace [next] "Flipping read order for next pass.");
+				self.opts = self.opts.with_backwards(! self.opts.backwards());
+
 				// After the first pass, always resume, never reset.
 				if pass == 1 {
-					self.opts = self.opts.with_resume(true);
+					self.opts = self.opts.with_resume(true).with_reset(false);
 				}
 			}
 		}
@@ -340,6 +319,10 @@ impl<'a> Ripper<'a> {
 			return Err(RipRipError::FirstTrackNum);
 		};
 
+		// Make sure we don't accidentally blow away any data while checking
+		// the status. ;)
+		self.opts = self.opts.with_resume(true).with_reset(false);
+
 		// Load a bunch of other stuff!
 		let toc = self.disc.toc();
 		let _res = progress.try_reset(self.tracks.len() as u32);
@@ -350,7 +333,7 @@ impl<'a> Ripper<'a> {
 		for entry in self.tracks.values_mut() {
 			if killed.killed() { return Err(RipRipError::Killed); }
 
-			if state_path(toc, entry.track).is_ok_and(|s| s.is_file()) {
+			if RipState::exists(toc, entry.track) {
 				state.replace(entry.track, &self.opts)?;
 				entry.preverify(&state, &self.opts)?;
 			}
@@ -365,45 +348,78 @@ impl<'a> Ripper<'a> {
 }
 
 impl Ripper<'_> {
+	/// # Preverify Tracks.
+	///
+	/// Double-check existing rips (if resuming) before getting down to the
+	/// business at hand, excluding any from the upcoming workload that have
+	/// already been verified.
+	///
+	/// Returns the number of pre-verified tracks.
+	fn preverify(
+		&mut self,
+		toc: &Toc,
+		state: &mut RipState,
+		share: &mut RipShare,
+		progress: &Progless,
+		killed: KillSwitch,
+	) -> Result<(u8, u8), RipRipError> {
+		let mut verified = 0;
+		let mut missing = 0;
+		for entry in self.tracks.values_mut() {
+			if ! killed.killed() {
+				if RipState::exists(toc, entry.track) {
+					state.replace(entry.track, &self.opts)?;
+					if entry.preverify(state, &self.opts)? {
+						let _res = share.progress.push_msg(happy_track_msg(entry.track));
+						progress.increment_n(entry.sectors * u32::from(self.opts.passes()));
+						verified += 1;
+					}
+				}
+				else { missing += 1; }
+			}
+
+			progress.increment();
+		}
+
+		// Disable the count-resetting options; that will have triggered
+		// above for all applicable state files.
+		self.opts = self.opts.with_resume(true).with_reset(false);
+
+		// Mention if there are missing states.
+		if missing != 0 {
+			log!(
+				@trace
+				"Missing state data for {}.",
+				missing.nice_inflect("track", "tracks"),
+			);
+		}
+
+		Ok((verified, missing))
+	}
+
 	/// # CTDB Repair.
 	///
 	/// Try to automatically repair any not-quite-right track rips, marking
 	/// them confirmed if successful.
 	fn try_ctdb(
 		&mut self,
-		session: &mut ctdb::Session,
-		resume: bool,
-		pass: u8,
+		session: &mut RepairSession,
 		progress: &Progless,
 		killed: KillSwitch,
 	) {
-		let unavailable = self.tracks.values()
-			.filter_map(|e|
-				if self.touched.contains(e.track.number()) { None }
-				else { Some(e.track.number()) }
-			)
-			.collect::<TrackNumSet>();
-
-		let refresh = self.tracks.values()
-			.filter_map(|e|
-				if self.changed.contains(e.track.number()) {
-					Some(e.track.number())
-				}
-				else { None }
-			)
-			.collect::<TrackNumSet>();
+		if killed.killed() { return; }
 
 		let toc = self.disc.toc();
 		progress.set_title(Some(Msg::new(("Verifying", AnsiColor::Misc199), "Checking CTDB repair…")));
 
 		let res = session.check(
 			toc,
-			&self.opts.with_resume(resume),
+			&self.opts,
 			killed,
-			ctdb::RepairState::new(unavailable, refresh),
+			self.changed,
 		);
-		if ! res.is_empty() {
-			let passes_left = u32::from(self.opts.passes().saturating_sub(pass));
+		if let Some(res) = res {
+			let passes_left = u32::from(self.opts.passes().saturating_sub(self.passes_run));
 			for entry in self.tracks.values_mut() {
 				if Some(true) == entry.verify_repair(toc, &self.opts, &res) {
 					let _res = progress.push_msg(happy_track_msg(entry.track));
@@ -416,6 +432,14 @@ impl Ripper<'_> {
 }
 
 impl Ripper<'_> {
+	#[must_use]
+	/// # All Tracks?
+	///
+	/// Returns `true` if the entire album is due to be ripped.
+	const fn all_tracks(&self) -> bool {
+		self.opts.all_tracks(self.disc.toc())
+	}
+
 	/// # Summarize.
 	///
 	/// Print a colored bar, some numbers, and a status for the rip as a whole.
@@ -882,7 +906,7 @@ impl RipEntry {
 	/// This method loads a `RipState` populated with the (allegedly) repaired
 	/// audio data, replacing the original if the repaired samples verify
 	/// against the AccurateRip/CTDB checksums.
-	fn verify_repair(&mut self, toc: &Toc, opts: &RipOptions, res: &ctdb::Outcome)
+	fn verify_repair(&mut self, toc: &Toc, opts: &RipOptions, res: &RepairResult)
 	-> Option<bool> {
 		if self.quality.1.is_confirmed() { return Some(false); }
 
