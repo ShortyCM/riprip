@@ -24,6 +24,7 @@ use crate::{
 	IsrcMap,
 	KillSwitch,
 	macros::log,
+	RepairError,
 	RipManifest,
 	RipOptions,
 	Ripper,
@@ -433,6 +434,7 @@ impl Disc {
 		let mut rip = Ripper::new(self, opts)?;
 		rip.rip(progress, killed)?;
 		rip.summarize();
+		let repairability = rip.summarize_repairability(killed);
 
 		// Mention all the file paths and statuses, and maybe build a cue
 		// sheet to go along with them.
@@ -523,6 +525,15 @@ impl Disc {
 			// Add HTOA footnote, if applicable.
 			if htoa_likely { write_htoa_likely(&mut handle); }
 			else if htoa_any { write_htoa_any(&mut handle); }
+
+			// Add repairability footnote, if applicable.
+			if let Some(reason) = repairability {
+				write_repairability(
+					&mut handle,
+					reason,
+					opts.all_tracks(&self.toc, false),
+				);
+			}
 
 			// Add an extra line break for separation, flush, and quit.
 			let _res = writeln!(&mut handle).and_then(|()| handle.flush());
@@ -728,6 +739,60 @@ fn write_htoa_any(stderr: &mut StderrLock<'static>) {
 			csi!(reset, light_yellow), "likely",
 			ansi!((reset, dim) " to be safe."),
 		),
+	);
+}
+
+/// # Write Repairability Footnote.
+///
+/// If the rip would have benefited from repair and that didn't happen, try
+/// to explain why.
+fn write_repairability(
+	stderr: &mut StderrLock<'static>,
+	reason: RepairError,
+	full_rip: bool,
+) {
+	use std::io::Write;
+
+	// Always write to STDERR.
+	let _res = writeln!(
+		stderr,
+		concat!(
+			csi!(light_red), "\n*",
+			ansi!((reset, dim) "{body}"),
+		),
+		body = match reason {
+			RepairError::Disabled if full_rip => concat!(
+				" Parity data exists for this disc, potentially allowing\n",
+				"  the outstanding issues to be automatically repaired.",
+			),
+			RepairError::Disabled => concat!(
+				" Parity data exists for this disc, potentially allowing\n",
+				"  the outstanding issues to be automatically repaired,\n",
+				"  but you'll need to rip the whole album to find out.",
+			),
+			RepairError::NoParity => concat!(
+				" This disc has no associated parity data. Automatic\n",
+				"  repair will not be possible.",
+			),
+			RepairError::Alignment => concat!(
+				" Automatic repair is not currently possible as the rip",
+				"  doesn't match the associated parity data, but that",
+				"  might change after a few more passes.",
+			),
+			RepairError::Codeword | RepairError::Checksum => concat!(
+				" Parity data exists for this disc, but the rip is too",
+				"  inconsistent for automatic repair. Give it a few more",
+				"  passes and see what happens!",
+			),
+			RepairError::Ambiguous => concat!(
+				" Multiple conflicting repair solutions exist for this",
+				"  rip so no fixes have been attempted. Additional passes",
+				"  may help resolve the ambiguity.",
+			),
+
+			// This shouldn't be reachable.
+			RepairError::Canceled => " Automatic repair was not attempted.",
+		}
 	);
 }
 

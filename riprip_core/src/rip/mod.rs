@@ -37,9 +37,11 @@ use ctdb::{
 	RepairResult,
 	RepairSession,
 };
+pub(super) use ctdb::RepairError;
 use dactyl::{
 	NiceElapsed,
 	NiceU32,
+	NiceU64,
 	NiceU8,
 	traits::NiceInflection,
 };
@@ -60,11 +62,7 @@ use std::{
 	borrow::Cow,
 	collections::BTreeMap,
 	fmt,
-	num::{
-		NonZeroU8,
-		NonZeroU32,
-		NonZeroUsize,
-	},
+	num::NonZeroU32,
 	path::PathBuf,
 	time::Instant,
 };
@@ -95,6 +93,9 @@ pub(crate) struct Ripper<'a> {
 
 	/// # Track Details.
 	tracks: BTreeMap<u8, RipEntry>,
+
+	/// # Repair Session.
+	repair: Option<RepairSession>,
 
 	/// # Total Sectors (across all passes, plus one)
 	total: NonZeroU32,
@@ -137,11 +138,15 @@ impl<'a> Ripper<'a> {
 			.and_then(NonZeroU32::new)
 			.ok_or(RipRipError::RipOverflow)?;
 
+		// CTDB repair session.
+		let repair = RepairSession::new(toc, opts);
+
 		Ok(Self {
 			now: Instant::now(),
 			disc,
 			opts: *opts,
 			tracks,
+			repair,
 			total,
 			changed: TrackNumSet::new(),
 			passes_run: 0,
@@ -185,7 +190,6 @@ impl<'a> Ripper<'a> {
 
 		// Load a bunch of other stuff!
 		let toc = self.disc.toc();
-		let ctdb = RepairSession::new(toc, &self.opts);
 		progress.reset(self.total);
 		progress.set_title(Some(Msg::new(("Initializing", AnsiColor::Misc199), standby_msg())));
 		let mut state = RipState::new(toc, first_track, &self.opts)?;
@@ -195,7 +199,7 @@ impl<'a> Ripper<'a> {
 		// etc. But only if we're resuming.
 		if self.opts.resume() {
 			// Verify existing rips so we can check them off the list.
-			let (verified, missing) = self.preverify(
+			let (_, missing) = self.preverify(
 				toc,
 				&mut state,
 				&mut share,
@@ -206,13 +210,7 @@ impl<'a> Ripper<'a> {
 			// If any of the to-rip tracks are unverified and we've already
 			// got state data for the whole album, give repair a go to see if
 			// we can't jump straight to the end!
-			if
-				missing == 0 &&
-				let Some(session) = &ctdb &&
-				usize::from(verified) < self.tracks.len()
-			{
-				self.try_ctdb(session, progress, killed);
-			}
+			if missing == 0  { self.try_ctdb(progress, killed); }
 
 			// Reset the first track to the one we'll actually be ripping.
 			if let Some(first_track) = self.tracks.values().find(|entry| ! entry.skippable()) {
@@ -279,13 +277,7 @@ impl<'a> Ripper<'a> {
 
 			// If any of the track(s) were changed during the pass, and any
 			// remain unverified, give repair a(nother) shot!
-			if
-				! self.changed.is_empty() &&
-				let Some(session) = &ctdb &&
-				self.tracks.values().any(|e| ! e.skippable())
-			{
-				self.try_ctdb(session, progress, killed);
-			}
+			if ! self.changed.is_empty() { self.try_ctdb(progress, killed); }
 
 			// Flip the read order for next time?
 			if pass < self.opts.passes() && self.opts.flip_flop() {
@@ -405,13 +397,18 @@ impl Ripper<'_> {
 	///
 	/// Try to automatically repair any not-quite-right track rips, marking
 	/// them confirmed if successful.
-	fn try_ctdb(
-		&mut self,
-		session: &RepairSession,
-		progress: &Progless,
-		killed: KillSwitch,
-	) {
-		if killed.killed() { return; }
+	fn try_ctdb(&mut self, progress: &Progless, killed: KillSwitch) {
+		// Don't bother if we're closing up shop, or every numbered track is
+		// skippable.
+		if
+			killed.killed() ||
+			self.tracks.values().all(|e| e.track.is_htoa() || e.skippable())
+		{
+			return;
+		}
+
+		// And don't bother if we don't have a session.
+		let Some(session) = &mut self.repair else { return; };
 
 		let toc = self.disc.toc();
 		progress.set_title(Some(Msg::new(("Verifying", AnsiColor::Misc199), "Checking CTDB repair…")));
@@ -453,6 +450,7 @@ impl Ripper<'_> {
 			if self.opts.ctdb_repair() { self.passes_run }
 			else { self.opts.passes() };
 		let elapsed = NiceElapsed::from(self.now.elapsed());
+
 		Msg::new(("Ripped", AnsiColor::Misc199), format!(
 			"{}, {}, in {elapsed}.",
 			ripped.nice_inflect("track", "tracks"),
@@ -461,18 +459,9 @@ impl Ripper<'_> {
 			.with_newline(true)
 			.eprint();
 
-		let mut status = Msg::new(("Status", AnsiColor::Misc199), q2.summarize());
-		if let Some((samples, tracks)) = self.count_repairs() {
-			status.set_suffix(format!(
-				"\n        Corrected {} {}.",
-				samples.nice_inflect("sample", "samples"),
-				fmt::from_fn(|f|
-					if tracks.get() == 1 { f.write_str("in 1 track") }
-					else { write!(f, "across {} tracks", NiceU8::from(tracks)) }
-				),
-			));
-		}
-		status.with_newline(true).eprint();
+		Msg::new(("Status", AnsiColor::Misc199), q2.summarize())
+			.with_newline(true)
+			.eprint();
 
 		// Print the bar and legend(s).
 		eprintln!("        {}", q2.bar());
@@ -483,6 +472,38 @@ impl Ripper<'_> {
 		// An extra line to give some separation between this task and the
 		// next.
 		eprintln!();
+	}
+
+	#[must_use]
+	/// # Summarize Repairability?
+	///
+	/// If repair didn't happen and was "needed", return the reason why along
+	/// with the number of parity candidates.
+	pub(crate) fn summarize_repairability(&self, killed: KillSwitch)
+	-> Option<RepairError> {
+		// Repair isn't needed or already happened!
+		if self.tracks.values().all(|e| e.track.is_htoa() || e.skippable()) {
+			None
+		}
+
+		// Ask the session what's up.
+		else if let Some(session) = &self.repair { session.error() }
+
+		// If there's no session (and repair isn't disabled), must not
+		// have any associated parity data.
+		else if self.opts.ctdb_repair() { Some(RepairError::NoParity) }
+
+		// If repair was disabled, let's check to see whether or not
+		// parity is even available.
+		else if
+			! killed.killed() &&
+			RepairSession::parity_exists(self.disc.toc(), &self.opts)
+		{
+			Some(RepairError::Disabled)
+		}
+
+		// The user wants to quit early, let 'em. Haha.
+		else { None }
 	}
 
 	#[expect(clippy::option_if_let_else, reason = "Too messy.")]
@@ -621,29 +642,6 @@ impl Ripper<'_> {
 
 		if out.is_empty() { None }
 		else { Some(out) }
-	}
-
-	/// # Summarize Repairs.
-	///
-	/// Count up and return the total number of samples and tracks repaired,
-	/// if any.
-	fn count_repairs(&self) -> Option<(NonZeroUsize, NonZeroU8)> {
-		let mut samples = 0_usize;
-		let mut tracks = 0_u8;
-		for e in self.tracks.values() {
-			if e.repairs != 0 {
-				samples = samples.saturating_add(e.repairs);
-				tracks += 1;
-			}
-		}
-
-		if
-			let Some(samples) = NonZeroUsize::new(samples) &&
-			let Some(tracks) = NonZeroU8::new(tracks)
-		{
-			Some((samples, tracks))
-		}
-		else { None }
 	}
 }
 
@@ -953,7 +951,7 @@ impl RipEntry {
 
 		log!(
 			@debug
-			"Checking track {} with {}.",
+			"Rechecking track {} with {}.",
 			self.track.number(),
 			repairs.len().nice_inflect("repaired sample", "repaired samples")
 		);
@@ -1124,12 +1122,17 @@ fn happy_track_msg(entry: &RipEntry) -> Msg {
 	Msg::new(
 		("Accurate", AnsiColor::LightGreen),
 		format!(
-			"Track #{:02} has been successfully rescued{}.",
+			"Track #{:02} has been successfully rescued.{}",
 			entry.track.number(),
 			fmt::from_fn(|f|
 				if entry.repairs == 0 { Ok(()) }
 				else {
-					write!(f, ", {} repaired", entry.repairs.nice_inflect("sample", "samples"))
+					write!(
+						f,
+						concat!(dim!(" (fixed "), "{len}", dim!(" sample{s})")),
+						len=NiceU64::from(entry.repairs),
+						s=if entry.repairs == 1 { "" } else { "s" },
+					)
 				}
 			)
 		),

@@ -106,30 +106,6 @@ pub(super) enum Quality {
 
 
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-/// # Repair State Errors.
-///
-/// This enum is used to qualify the furthest validation reached without
-/// obtaining a unique repair.
-pub(super) enum Rejection {
-	/// No alignment passed the sampled codeword checks.
-	Alignment,
-
-	/// The candidate could not correct every lane while preserving trusted words.
-	Codeword,
-
-	/// A complete decoding disagreed with the published checksums.
-	Checksum,
-
-	/// Two alignments yielded distinct checksum-verified changes.
-	Ambiguous,
-
-	/// The caller cancelled the work.
-	Cancelled,
-}
-
-
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 /// # Repair Details.
 ///
@@ -159,6 +135,60 @@ impl Repair {
 	pub(super) const fn corrections(&self) -> &[(usize, u16)] {
 		self.corrections.as_slice()
 	}
+}
+
+
+
+#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+/// # Repair State Errors.
+///
+/// This enum is used to qualify the furthest validation reached without
+/// obtaining a unique repair.
+pub(crate) enum RepairError {
+	/// # Repair Disabled.
+	///
+	/// Repair may or may not be possible; no lookup was performed because
+	/// the rip is either incomplete or repair was explicitly disabled.
+	Disabled,
+
+	/// # No Qualifying Entries.
+	///
+	/// The CUETools lookup either returned no parity records or none with
+	/// the confidence required.
+	NoParity,
+
+	/// # Syndrome Mismatch.
+	///
+	/// The syndrome fingerprint couldn't be matched at any tested alignment,
+	/// either because it doesn't apply to our rip or our rip is too messed up
+	/// to proeprly identify.
+	Alignment,
+
+	/// # Correction Failed.
+	///
+	/// Lane corrections couldn't be applied without losing trusted words,
+	/// likely indicating the rip is still a little too messed up for repair.
+	Codeword,
+
+	/// # Checksum Mismatch.
+	///
+	/// Post-repair verification failed to match the associated checksums.
+	/// Again, the rip quality probably isn't good enough yet for repair.
+	Checksum,
+
+	/// # Contradictory Solutions.
+	///
+	/// Two or more distinct repair candidates were found. Without knowing
+	/// which is "right", both are ignored.
+	///
+	/// TODO: we could either ask the user for input at the end, or add a
+	/// CLI tie-breaker preference option (most popular, least changes).
+	Ambiguous,
+
+	/// # User Abort.
+	///
+	/// The killswitch was fired during figuring.
+	Canceled,
 }
 
 
@@ -254,7 +284,7 @@ impl<'a, const S: u16, const H: usize> Snapshot<'a, S, H> {
 	///
 	/// Find an alignment whose corrections satisfy the published checksums.
 	pub(super) fn find(&self, entry: &Entry, reference: &[u16], killed: KillSwitch)
-	-> Result<Repair, Rejection> {
+	-> Result<Repair, RepairError> {
 		const {
 			assert!(
 				S as usize == H &&
@@ -266,9 +296,9 @@ impl<'a, const S: u16, const H: usize> Snapshot<'a, S, H> {
 		let offsets = std::iter::once(0).chain((1..=Self::MAX_ALIGN).flat_map(|n| [n, -n]));
 
 		let mut verified: Option<Repair> = None;
-		let mut reason = Rejection::Alignment;
+		let mut reason = RepairError::Alignment;
 		for offset in offsets {
-			if killed.killed() { return Err(Rejection::Cancelled); }
+			if killed.killed() { return Err(RepairError::Canceled); }
 
 			let roots = reference.len() / usize::from(Self::LANES.get());
 
@@ -282,7 +312,7 @@ impl<'a, const S: u16, const H: usize> Snapshot<'a, S, H> {
 				})
 			}) { continue; }
 
-			if reason == Rejection::Alignment { reason = Rejection::Codeword; }
+			if reason == RepairError::Alignment { reason = RepairError::Codeword; }
 			let window = self.geometry.window(offset);
 			for hints in [Hints::Known, Hints::Unknown, Hints::Suspect] {
 				let Some(corrections) = self.solve(offset, reference, hints, killed) else { break; };
@@ -292,7 +322,7 @@ impl<'a, const S: u16, const H: usize> Snapshot<'a, S, H> {
 				if verified.as_ref().is_some_and(|repair| repair.corrections == corrections) { break; }
 
 				// Failure after this will be checksum-related.
-				reason = Rejection::Checksum;
+				reason = RepairError::Checksum;
 				if
 					checksum(self.pcm, window.clone(), &corrections) == entry.disc_checksum() &&
 					matches_tracks(self.pcm, entry, window.clone(), offset, &corrections)
@@ -301,7 +331,7 @@ impl<'a, const S: u16, const H: usize> Snapshot<'a, S, H> {
 					if corrections.is_empty() { return Ok(Repair::new(offset)); }
 
 					// Two verifications?!
-					if verified.is_some() { return Err(Rejection::Ambiguous); }
+					if verified.is_some() { return Err(RepairError::Ambiguous); }
 
 					// Store the result and back around again.
 					verified = Some(Repair { offset, corrections });
@@ -310,7 +340,7 @@ impl<'a, const S: u16, const H: usize> Snapshot<'a, S, H> {
 			}
 		}
 
-		if killed.killed() { Err(Rejection::Cancelled) }
+		if killed.killed() { Err(RepairError::Canceled) }
 		else { verified.ok_or(reason) }
 	}
 

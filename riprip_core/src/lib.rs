@@ -117,8 +117,9 @@ use rip::{
 	buf::RipBuffer,
 	data::RipState,
 	manifest::RipManifest,
-	sample::RipSample,
+	RepairError,
 	Ripper,
+	sample::RipSample,
 };
 use std::{
 	collections::BTreeMap,

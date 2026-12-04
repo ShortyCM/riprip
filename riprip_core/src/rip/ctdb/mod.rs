@@ -29,10 +29,10 @@ use lookup::Entry;
 use repair::{
 	Geometry,
 	Quality,
-	Rejection,
 	Repair,
 	Snapshot,
 };
+pub(crate) use repair::RepairError;
 use std::{
 	fs::File,
 	range::legacy::Range,
@@ -184,6 +184,11 @@ pub(super) struct RepairSession {
 	///
 	/// The largest symbol count among the entries.
 	max_roots: SymbolCount,
+
+	/// # Last Error.
+	///
+	/// This holds the last error returned by `RepairSession::check`, if any.
+	error: Option<RepairError>,
 }
 
 impl RepairSession {
@@ -228,6 +233,7 @@ impl RepairSession {
 			Some(Self {
 				entries,
 				max_roots,
+				error: None,
 			})
 		}
 		else {
@@ -242,7 +248,7 @@ impl RepairSession {
 	///
 	/// Validate and publish the currently saved evidence, if possible.
 	pub(super) fn check(
-		&self,
+		&mut self,
 		toc: &Toc,
 		opts: &RipOptions,
 		killed: KillSwitch,
@@ -259,14 +265,20 @@ impl RepairSession {
 		let audio = Audio::load(toc, opts, frames, killed)?;
 
 		// Look for a match and calculate the repairs.
-		let (entry, repair) = Snapshot::new(
+		let snapshot = Snapshot::new(
 			geometry,
 			&audio.pcm,
 			&audio.quality,
 			self.max_roots(),
 			killed,
-		)
-			.and_then(|snapshot| find_repair(&snapshot, entries, killed))?;
+		)?;
+		let (entry, repair) = match find_repair(&snapshot, entries, killed) {
+			Ok(v) => v,
+			Err(e) => {
+				self.error.replace(e);
+				return None;
+			},
+		};
 
 		// Try to put it all together!
 		let res = RepairResult::new(
@@ -278,6 +290,7 @@ impl RepairSession {
 			refresh,
 		)?;
 
+		// Quick log.
 		let offset = repair.offset();
 		let entry_id = entry.id();
 		log!(
@@ -286,7 +299,29 @@ impl RepairSession {
 			repair.corrections().len().nice_inflect("corrected channel word", "corrected channel words"),
 		);
 
+		// Return it.
 		Some(res)
+	}
+
+	#[must_use]
+	/// # Repair Error.
+	///
+	/// Return the most advanced error returned during repair checks, if any,
+	/// and not just a user abort.
+	pub(super) const fn error(&self) -> Option<RepairError> {
+		if let Some(v) = self.error && ! matches!(v, RepairError::Canceled) {
+			Some(v)
+		}
+		else { None }
+	}
+
+	#[must_use]
+	/// # Parity Exists?
+	///
+	/// Perform a standalone CTDB lookup, returning the number of qualifying
+	/// entries, if any.
+	pub(super) fn parity_exists(toc: &Toc, opts: &RipOptions) -> bool {
+		Entry::lookup(toc, opts).is_some()
 	}
 
 	#[must_use]
@@ -456,36 +491,54 @@ fn find_repair<'a>(
 	snapshot: &Snapshot<'_>,
 	entries: &'a [Entry],
 	killed: KillSwitch,
-) -> Option<(&'a Entry, Repair)> {
+) -> Result<(&'a Entry, Repair), RepairError> {
+	let mut err = RepairError::Alignment;
 	let mut verified: Option<(&Entry, Repair)> = None;
 	let mut ambiguous = false;
+
+	// Look for all matches, starting with the best.
 	for entry in entries {
-		if killed.killed() { return None; }
+		if killed.killed() { return Err(RepairError::Canceled); }
 
 		let parity = entry.parity_data();
 		let repair = match snapshot.find(entry, parity, killed) {
 			Ok(repair) => repair,
-			Err(Rejection::Cancelled) => return None,
-			Err(reason) => {
-				ambiguous |= matches!(reason, Rejection::Ambiguous);
+
+			// Note but defer ambiguous errors until the end.
+			Err(RepairError::Ambiguous) => {
+				ambiguous = true;
+				continue;
+			},
+
+			// Honor user aborts immediately.
+			Err(RepairError::Canceled) => return Err(RepairError::Canceled),
+
+			// Note other errors (if farther along than we've seen) but
+			// keep on looking.
+			Err(e) => {
+				err = std::cmp::max(err, e);
 				continue;
 			},
 		};
 
-		if repair.corrections().is_empty() { return Some((entry, repair)); }
+		// Direct hit!
+		if repair.corrections().is_empty() { return Ok((entry, repair)); }
 
+		// If there was a previous match and it has different corrections than
+		// this one, note the ambiguity but continue the search.
 		if let Some((_, current)) = &verified {
-			ambiguous |= current.corrections() != repair.corrections();
+			if current.corrections() != repair.corrections() { ambiguous = true; }
 		}
+		// Store this match for future comparison and/or return.
 		else { verified = Some((entry, repair)); }
 	}
 
 	if ambiguous {
 		log!(@warn "Parity corrections are too ambiguous to apply.");
-		return None;
+		return Err(RepairError::Ambiguous);
 	}
 
-	verified
+	verified.ok_or(err)
 }
 
 /// # Matches WAV?

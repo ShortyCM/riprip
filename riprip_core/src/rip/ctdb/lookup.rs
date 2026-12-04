@@ -181,7 +181,7 @@ mod tests {
 		repair::{
 			Geometry,
 			Quality,
-			Rejection,
+			RepairError,
 			Snapshot,
 			unchanged_crcs,
 		},
@@ -400,14 +400,14 @@ mod tests {
 		entry.disc_checksum ^= 1;
 		assert_eq!(
 			snapshot.find(&entry, &parity, kill_switch()).err(),
-			Some(Rejection::Checksum),
+			Some(RepairError::Checksum),
 			"reject a wrong disc CRC",
 		);
 		entry.disc_checksum ^= 1;
 		entry.checks[0].1 ^= 1;
 		assert_eq!(
 			snapshot.find(&entry, &parity, kill_switch()).err(),
-			Some(Rejection::Checksum),
+			Some(RepairError::Checksum),
 			"reject a wrong track CRC",
 		);
 		entry.checks[0].1 ^= 1;
@@ -479,7 +479,7 @@ mod tests {
 			.expect("test snapshot");
 		assert_eq!(
 			snapshot.find(&entry, &parity, kill_switch()).err(),
-			Some(Rejection::Ambiguous),
+			Some(RepairError::Ambiguous),
 			"the same pulse can be synthesized at different positions relative to the local rip",
 		);
 	}
