@@ -603,6 +603,7 @@ impl LaneHints {
 
 
 
+#[must_use]
 /// # CRC with Corrections.
 ///
 /// Stream a checksummed interval with the proposed corrections applied,
@@ -636,66 +637,7 @@ pub(super) fn checksum(pcm: &[u16], range: Range<usize>, corrections: &[(usize, 
 	crc.finalize()
 }
 
-/// # CRC by Offset.
-///
-/// Calculate the clean-audio CRC for each alignment without rescanning the
-/// disc.
-pub(super) fn unchanged_crcs<const S: u16>(
-	pcm: &[u16],
-	geometry: Geometry<S>,
-	killed: KillSwitch,
-) -> Vec<(isize, u32)> {
-	let early = geometry.window(-Geometry::<S>::MAX_ALIGN);
-	let late = geometry.window(Geometry::<S>::MAX_ALIGN);
-	let offsets = std::iter::once(0).chain((1..=Geometry::<S>::MAX_ALIGN).flat_map(|n| [n, -n]));
-	if late.start >= early.end {
-		return offsets.take_while(|_| ! killed.killed()).map(|offset| {
-			(offset, checksum(pcm, geometry.window(offset), &[]))
-		}).collect();
-	}
-
-	// The PCM slice should always contain all the ranges, but the compiler
-	// might not be able to keep track of that on its own.
-	if
-		pcm.len() < 2 * late.start ||
-		pcm.len() < 2 * late.end ||
-		pcm.len() < 2 * early.end
-	{
-		std::hint::cold_path();
-		return Vec::new();
-	}
-
-	// Convert head and tail words to bytes for later checking.
-	let head: Vec<u8> = pcm[2 * early.start..2 * late.start].iter()
-		.flat_map(|word| word.to_le_bytes())
-		.collect();
-
-	let tail: Vec<u8> = pcm[2 * early.end..2 * late.end].iter()
-		.flat_map(|word| word.to_le_bytes())
-		.collect();
-
-	// Pre-check the middle; this won't change.
-	let mut middle = Hasher::new();
-	for block in pcm[2 * late.start..2 * early.end].chunks(4096) {
-		let mut packed = [0; 8192];
-		for (&word, out) in block.iter().zip(packed.as_chunks_mut::<2>().0) {
-			*out = word.to_le_bytes();
-		}
-		middle.update(&packed[..block.len() * 2]);
-		if killed.killed() { return Vec::new(); }
-	}
-
-	// Calculate and return the offsets and checksums at each position.
-	offsets.take_while(|_| ! killed.killed()).map(|offset| {
-		let edge = (offset + Geometry::<S>::MAX_ALIGN).cast_unsigned() * 4;
-		let mut hasher = Hasher::new();
-		hasher.update(&head[edge..]);
-		hasher.combine(&middle);
-		hasher.update(&tail[..edge]);
-		(offset, hasher.finalize())
-	}).collect()
-}
-
+#[must_use]
 /// # Matches Tracks?
 ///
 /// Check every published track CRC in the pressing's track coordinates.

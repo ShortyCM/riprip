@@ -185,7 +185,7 @@ impl<'a> Ripper<'a> {
 
 		// Load a bunch of other stuff!
 		let toc = self.disc.toc();
-		let mut ctdb = RepairSession::new(toc, &self.opts);
+		let ctdb = RepairSession::new(toc, &self.opts);
 		progress.reset(self.total);
 		progress.set_title(Some(Msg::new(("Initializing", AnsiColor::Misc199), standby_msg())));
 		let mut state = RipState::new(toc, first_track, &self.opts)?;
@@ -208,7 +208,7 @@ impl<'a> Ripper<'a> {
 			// we can't jump straight to the end!
 			if
 				missing == 0 &&
-				let Some(session) = &mut ctdb &&
+				let Some(session) = &ctdb &&
 				usize::from(verified) < self.tracks.len()
 			{
 				self.try_ctdb(session, progress, killed);
@@ -281,7 +281,7 @@ impl<'a> Ripper<'a> {
 			// remain unverified, give repair a(nother) shot!
 			if
 				! self.changed.is_empty() &&
-				let Some(session) = &mut ctdb &&
+				let Some(session) = &ctdb &&
 				self.tracks.values().any(|e| ! e.skippable())
 			{
 				self.try_ctdb(session, progress, killed);
@@ -407,7 +407,7 @@ impl Ripper<'_> {
 	/// them confirmed if successful.
 	fn try_ctdb(
 		&mut self,
-		session: &mut RepairSession,
+		session: &RepairSession,
 		progress: &Progless,
 		killed: KillSwitch,
 	) {

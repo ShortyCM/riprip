@@ -27,14 +27,11 @@ use cdtoc::{
 use dactyl::traits::NiceInflection;
 use lookup::Entry;
 use repair::{
-	checksum,
 	Geometry,
-	matches_tracks,
 	Quality,
 	Rejection,
 	Repair,
 	Snapshot,
-	unchanged_crcs,
 };
 use std::{
 	fs::File,
@@ -187,12 +184,6 @@ pub(super) struct RepairSession {
 	///
 	/// The largest symbol count among the entries.
 	max_roots: SymbolCount,
-
-	/// # Last Repair Details.
-	///
-	/// If only the guard windows were read, we'll want to recheck the
-	/// correction.
-	last_repair: Option<(u64, Repair)>,
 }
 
 impl RepairSession {
@@ -237,7 +228,6 @@ impl RepairSession {
 			Some(Self {
 				entries,
 				max_roots,
-				last_repair: None,
 			})
 		}
 		else {
@@ -252,7 +242,7 @@ impl RepairSession {
 	///
 	/// Validate and publish the currently saved evidence, if possible.
 	pub(super) fn check(
-		&mut self,
+		&self,
 		toc: &Toc,
 		opts: &RipOptions,
 		killed: KillSwitch,
@@ -266,47 +256,19 @@ impl RepairSession {
 			return None;
 		};
 		let entries = self.entries.as_slice();
-
 		let audio = Audio::load(toc, opts, frames, killed)?;
-		let previous = self.last_repair.as_ref().and_then(|(id, repair)| {
-			let entry = entries.iter().find(|entry| entry.id() == *id)?;
-			let window = geometry.window(repair.offset());
-			(
-				checksum(&audio.pcm, window.clone(), repair.corrections()) == entry.disc_checksum() &&
-				matches_tracks(&audio.pcm, entry, window, repair.offset(), repair.corrections())
-			)
-				.then(|| (entry, repair.clone()))
-		});
-		let (entry, repair) =
-			if let Some(candidate) = previous { candidate }
-			else {
-				let crcs = unchanged_crcs(&audio.pcm, geometry, killed);
-				let already_verified = crcs.iter().find_map(|&(offset, crc)| {
-					entries.iter().find_map(|e|
-						if
-							e.disc_checksum() == crc &&
-							matches_tracks(&audio.pcm, e, geometry.window(offset), offset, &[])
-						{
-							Some((offset, e))
-						}
-						else { None }
-					)
-				});
-				if let Some((offset, entry)) = already_verified {
-					(entry, Repair::new(offset))
-				}
-				else {
-					Snapshot::new(
-						geometry,
-						&audio.pcm,
-						&audio.quality,
-						self.max_roots(),
-						killed,
-					)
-						.and_then(|snapshot| find_repair(&snapshot, entries, killed))?
-				}
-			};
 
+		// Look for a match and calculate the repairs.
+		let (entry, repair) = Snapshot::new(
+			geometry,
+			&audio.pcm,
+			&audio.quality,
+			self.max_roots(),
+			killed,
+		)
+			.and_then(|snapshot| find_repair(&snapshot, entries, killed))?;
+
+		// Try to put it all together!
 		let res = RepairResult::new(
 			toc,
 			killed,
@@ -316,13 +278,14 @@ impl RepairSession {
 			refresh,
 		)?;
 
+		let offset = repair.offset();
+		let entry_id = entry.id();
 		log!(
-			@trace
-			"Tentatively verified {} at offset {:+} frames.",
+			@trace [offset, entry_id]
+			"Tentatively verified {}.",
 			repair.corrections().len().nice_inflect("corrected channel word", "corrected channel words"),
-			repair.offset(),
 		);
-		self.last_repair = Some((entry.id(), repair));
+
 		Some(res)
 	}
 
