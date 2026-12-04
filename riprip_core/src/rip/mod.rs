@@ -59,7 +59,12 @@ use quality::TrackQuality;
 use std::{
 	borrow::Cow,
 	collections::BTreeMap,
-	num::NonZeroU32,
+	fmt,
+	num::{
+		NonZeroU8,
+		NonZeroU32,
+		NonZeroUsize,
+	},
 	path::PathBuf,
 	time::Instant,
 };
@@ -180,9 +185,7 @@ impl<'a> Ripper<'a> {
 
 		// Load a bunch of other stuff!
 		let toc = self.disc.toc();
-		let mut ctdb =
-			if self.all_tracks() { RepairSession::new(toc, &self.opts) }
-			else { None };
+		let mut ctdb = RepairSession::new(toc, &self.opts);
 		progress.reset(self.total);
 		progress.set_title(Some(Msg::new(("Initializing", AnsiColor::Misc199), standby_msg())));
 		let mut state = RipState::new(toc, first_track, &self.opts)?;
@@ -218,6 +221,7 @@ impl<'a> Ripper<'a> {
 			// Nothing? Great!
 			else {
 				progress.finish();
+				eprintln!("\n"); // Add a line break.
 				return Ok(());
 			}
 		}
@@ -264,7 +268,7 @@ impl<'a> Ripper<'a> {
 				if entry.rip(&mut share, &mut state, &self.opts)? {
 					let skip = u32::from(self.opts.passes() - pass) * entry.sectors;
 					if skip != 0 { progress.increment_n(skip); }
-					let _res = share.progress.push_msg(happy_track_msg(entry.track));
+					let _res = share.progress.push_msg(happy_track_msg(entry));
 				}
 
 				// After hash.
@@ -293,7 +297,7 @@ impl<'a> Ripper<'a> {
 
 				// After the first pass, always resume, never reset.
 				if pass == 1 {
-					self.opts = self.opts.with_resume(true).with_reset(false);
+					self.opts = self.opts.preserve_data();
 				}
 			}
 		}
@@ -321,7 +325,7 @@ impl<'a> Ripper<'a> {
 
 		// Make sure we don't accidentally blow away any data while checking
 		// the status. ;)
-		self.opts = self.opts.with_resume(true).with_reset(false);
+		self.opts = self.opts.preserve_data();
 
 		// Load a bunch of other stuff!
 		let toc = self.disc.toc();
@@ -370,7 +374,7 @@ impl Ripper<'_> {
 				if RipState::exists(toc, entry.track) {
 					state.replace(entry.track, &self.opts)?;
 					if entry.preverify(state, &self.opts)? {
-						let _res = share.progress.push_msg(happy_track_msg(entry.track));
+						let _res = share.progress.push_msg(happy_track_msg(entry));
 						progress.increment_n(entry.sectors * u32::from(self.opts.passes()));
 						verified += 1;
 					}
@@ -381,9 +385,9 @@ impl Ripper<'_> {
 			progress.increment();
 		}
 
-		// Disable the count-resetting options; that will have triggered
-		// above for all applicable state files.
-		self.opts = self.opts.with_resume(true).with_reset(false);
+		// Disable the count-resetting options; they'll have triggered with
+		// the above loads.
+		self.opts = self.opts.preserve_data();
 
 		// Mention if there are missing states.
 		if missing != 0 {
@@ -422,7 +426,7 @@ impl Ripper<'_> {
 			let passes_left = u32::from(self.opts.passes().saturating_sub(self.passes_run));
 			for entry in self.tracks.values_mut() {
 				if Some(true) == entry.verify_repair(toc, &self.opts, &res) {
-					let _res = progress.push_msg(happy_track_msg(entry.track));
+					let _res = progress.push_msg(happy_track_msg(entry));
 					log!(@info "Successfully repaired track {:02}!", entry.track.number());
 					progress.increment_n(passes_left * entry.sectors);
 				}
@@ -432,14 +436,6 @@ impl Ripper<'_> {
 }
 
 impl Ripper<'_> {
-	#[must_use]
-	/// # All Tracks?
-	///
-	/// Returns `true` if the entire album is due to be ripped.
-	const fn all_tracks(&self) -> bool {
-		self.opts.all_tracks(self.disc.toc())
-	}
-
 	/// # Summarize.
 	///
 	/// Print a colored bar, some numbers, and a status for the rip as a whole.
@@ -464,9 +460,19 @@ impl Ripper<'_> {
 		))
 			.with_newline(true)
 			.eprint();
-		Msg::new(("Status", AnsiColor::Misc199), q2.summarize())
-			.with_newline(true)
-			.eprint();
+
+		let mut status = Msg::new(("Status", AnsiColor::Misc199), q2.summarize());
+		if let Some((samples, tracks)) = self.count_repairs() {
+			status.set_suffix(format!(
+				"\n        Corrected {} {}.",
+				samples.nice_inflect("sample", "samples"),
+				fmt::from_fn(|f|
+					if tracks.get() == 1 { f.write_str("in 1 track") }
+					else { write!(f, "across {} tracks", NiceU8::from(tracks)) }
+				),
+			));
+		}
+		status.with_newline(true).eprint();
 
 		// Print the bar and legend(s).
 		eprintln!("        {}", q2.bar());
@@ -616,6 +622,29 @@ impl Ripper<'_> {
 		if out.is_empty() { None }
 		else { Some(out) }
 	}
+
+	/// # Summarize Repairs.
+	///
+	/// Count up and return the total number of samples and tracks repaired,
+	/// if any.
+	fn count_repairs(&self) -> Option<(NonZeroUsize, NonZeroU8)> {
+		let mut samples = 0_usize;
+		let mut tracks = 0_u8;
+		for e in self.tracks.values() {
+			if e.repairs != 0 {
+				samples = samples.saturating_add(e.repairs);
+				tracks += 1;
+			}
+		}
+
+		if
+			let Some(samples) = NonZeroUsize::new(samples) &&
+			let Some(tracks) = NonZeroU8::new(tracks)
+		{
+			Some((samples, tracks))
+		}
+		else { None }
+	}
 }
 
 
@@ -644,6 +673,9 @@ struct RipEntry {
 
 	/// # CTDB Confidence.
 	ctdb: Option<u16>,
+
+	/// # Repairs.
+	repairs: usize,
 }
 
 impl RipEntry {
@@ -684,6 +716,7 @@ impl RipEntry {
 			quality: (quality, quality),
 			ar: None,
 			ctdb: None,
+			repairs: 0,
 		})
 	}
 }
@@ -857,7 +890,7 @@ impl RipEntry {
 		if self.track.is_htoa() { return false; }
 
 		// Check AccurateRip and CTDB in separate threads.
-		(self.ar, self.ctdb) = verify_track(self.track, state);
+		(self.ar, self.ctdb) = verify_track(self.track, state, false);
 
 		// If we're confirmed and the state isn't, update the state and our
 		// quality snapshot.
@@ -886,11 +919,12 @@ impl RipEntry {
 	-> Result<bool, RipRipError> {
 		if ! state.is_new() {
 			log!(@debug "Checking rip state for track {}.", self.track.number());
-			(self.ar, self.ctdb) = verify_track(self.track, state);
+			(self.ar, self.ctdb) = verify_track(self.track, state, false);
 			if opts.confidence() <= max_confidence(self.ar, self.ctdb) {
 				let tmp = TrackQuality::new_confirmed(self.quality.1.total());
 				self.quality = (tmp, tmp);
 				self.dst.replace(state.save_track()?);
+				self.repairs = state.repaired_samples();
 				return Ok(true);
 			}
 
@@ -910,19 +944,64 @@ impl RipEntry {
 	-> Option<bool> {
 		if self.quality.1.is_confirmed() { return Some(false); }
 
-		let state = RipState::from_repair(toc, self.track, opts, res)?;
+		// This should always return none unless there are actual changes.
+		let (state, repairs) = RipState::from_repair(toc, self.track, opts, res)?;
+		if repairs.is_empty() {
+			std::hint::cold_path();
+			return None;
+		}
 
-		log!(@debug "Checking repair state for track {}.", self.track.number());
+		log!(
+			@debug
+			"Checking track {} with {}.",
+			self.track.number(),
+			repairs.len().nice_inflect("repaired sample", "repaired samples")
+		);
 
-		(self.ar, self.ctdb) = verify_track(self.track, &state);
+		(self.ar, self.ctdb) = verify_track(self.track, &state, false);
+		let ar = self.ar;
+		let ctdb = self.ctdb;
 		if opts.confidence() <= max_confidence(self.ar, self.ctdb) {
+			log!(
+				@trace [ar, ctdb, opts.confidence()]
+				"Verified repairs for track {}.{}",
+				self.track.number(),
+				fmt::from_fn(|f| {
+					for (idx, old, new) in &repairs {
+						write!(
+							f,
+							"\n  {idx:09}  +0x{:08X}  -{old:#?}",
+							u32::from_le_bytes(*new),
+						)?;
+					}
+					Ok(())
+				}),
+			);
+
 			let tmp = TrackQuality::new_confirmed(self.quality.1.total());
 			self.quality = (tmp, tmp);
 			self.dst.replace(state.save_track().ok()?);
-			let _res = state.save_state();
+			self.repairs = repairs.len();
+			let _res = state.save_repair_state();
+
 			Some(true)
 		}
 		else {
+			if self.ar.is_none() && self.ctdb.is_none() {
+				log!(
+					@trace
+					"Unable to verify repaired track {}.",
+					self.track.number(),
+				);
+			}
+			else {
+				log!(
+					@trace [ar, ctdb, opts.confidence()]
+					"Repaired track {} verified, but with insufficient confidence.",
+					self.track.number(),
+				);
+			}
+
 			Some(false)
 		}
 	}
@@ -1041,10 +1120,19 @@ impl<'a> RipShare<'a> {
 /// # Happy Track Message.
 ///
 /// This returns a message for a track that has been confirmed.
-fn happy_track_msg(track: Track) -> Msg {
+fn happy_track_msg(entry: &RipEntry) -> Msg {
 	Msg::new(
 		("Accurate", AnsiColor::LightGreen),
-		format!("Track #{:02} has been successfully rescued.", track.number()),
+		format!(
+			"Track #{:02} has been successfully rescued{}.",
+			entry.track.number(),
+			fmt::from_fn(|f|
+				if entry.repairs == 0 { Ok(()) }
+				else {
+					write!(f, ", {} repaired", entry.repairs.nice_inflect("sample", "samples"))
+				}
+			)
+		),
 	)
 		.with_newline(true)
 }
@@ -1108,18 +1196,20 @@ const fn track_idx_to_bits(idx: u8) -> u128 {
 ///
 /// Check the track rip against both the AccurateRip and CUETools databases.
 /// To improve performance, this performs each check in a separate thread.
-fn verify_track(track: Track, state: &RipState)
+fn verify_track(track: Track, state: &RipState, quiet: bool)
 -> (Option<(u8, u8)>, Option<u16>) {
 	std::thread::scope(|s| {
 		let ar = s.spawn(|| chk_accuraterip(
 			state.toc(),
 			track,
 			state.track_slice(),
+			quiet,
 		));
 		let ctdb = s.spawn(|| chk_ctdb(
 			state.toc(),
 			track,
 			state.rip_slice(),
+			quiet,
 		));
 		(
 			ar.join().ok().flatten().map(|(v1, v2)| (v1.min(99), v2.min(99))),

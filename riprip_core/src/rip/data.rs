@@ -21,7 +21,6 @@ use crate::{
 	state_path,
 	track_path,
 };
-use dactyl::NiceU64;
 use std::{
 	fs::File,
 	io::{
@@ -42,6 +41,9 @@ use super::{
 };
 
 
+
+/// # Sample Replacements.
+pub(super) type RepairedSamples = Box<[(usize, RipSample, Sample)]>;
 
 /// # Buffer Size.
 ///
@@ -156,16 +158,13 @@ impl RipState {
 		track: Track,
 		opts: &RipOptions,
 		outcome: &RepairResult,
-	) -> Option<Self> {
+	) -> Option<(Self, RepairedSamples)> {
 		if ! outcome.repaired(track) { return None; }
 		let src = outcome.track_path(track)?;
 
-		let mut state = Self::new(
-			toc,
-			track,
-			&opts.with_resume(true).with_reset(false),
-		).ok()?;
+		let mut state = Self::new(toc, track, &opts.preserve_data()).ok()?;
 
+		// Read the temporary wave export.
 		let wav = std::fs::read(&src).ok()?;
 		let (wav_slice, rem) = wav.get(WAVE_HEADER.len()..)?.as_chunks::<{BYTES_PER_SAMPLE as usize}>();
 		if ! rem.is_empty() { return None; }
@@ -176,24 +175,16 @@ impl RipState {
 		if state_slice.len() != wav_slice.len() { return None; }
 
 		// Replace the samples.
-		let mut replaced = 0_u64;
-		for (old, new) in state_slice.iter_mut().zip(wav_slice) {
-			if old.update_repair(*new) {
-				replaced += 1;
+		let mut replaced = Vec::with_capacity(256);
+		for (k, (old, new)) in state_slice.iter_mut().zip(wav_slice).enumerate() {
+			if let Some(dropped) = old.update_repair(*new) {
+				replaced.push((k, dropped, *new));
 			}
 		}
 
 		// Return it if we changed anything.
-		if replaced == 0 { None }
-		else {
-			log!(
-				@trace
-				"Found {} candidate sample replacements for track #{}.",
-				NiceU64::from(replaced),
-				track.number(),
-			);
-			Some(state)
-		}
+		if replaced.is_empty() { None }
+		else { Some((state, replaced.into_boxed_slice())) }
 	}
 
 	#[must_use]
@@ -319,6 +310,38 @@ impl RipState {
 			if let RipSample::Maybe(v) = v { v.reset(); }
 		}
 		before != self.quick_hash()
+	}
+
+	/// # Save State (Repair).
+	///
+	/// Same as `RipState::save_state`, except the previous state file is
+	/// backed up instead of being overwritten outright.
+	pub(crate) fn save_repair_state(&self) -> Result<(), RipRipError> {
+		// The regular state path.
+		let src = state_path(&self.toc, self.track)
+			.map_err(|_| RipRipError::StateSave(self.track.number()))?;
+
+		// The destination we'll be copying to.
+		let dst = src.with_added_extension(format!(
+			"pre-repair-{}",
+			utc2k::unixtime(),
+		));
+
+		// In practice this should always be a file!
+		if src.is_file() {
+			std::fs::copy(&src, &dst)
+				.map_err(|_| RipRipError::StateSave(self.track.number()))?;
+		}
+
+		let res = self.save_state();
+
+		// If for some reason we couldn't replace the state, try to remove
+		// the backup.
+		if res.is_err() && dst.is_file() {
+			let _res = std::fs::remove_file(&dst);
+		}
+
+		res
 	}
 
 	/// # Save State.
@@ -474,6 +497,17 @@ impl RipState {
 	pub(super) fn track_quality(&self, opts: &RipOptions) -> TrackQuality {
 		let slice = self.track_slice();
 		TrackQuality::new(slice, opts.rereads())
+	}
+
+	#[must_use]
+	/// # Repaired Samples.
+	///
+	/// Return the total number of repaired samples, if any.
+	pub(super) fn repaired_samples(&self) -> usize {
+		self.track_slice()
+			.iter()
+			.filter(|v| matches!(v, RipSample::Repair(_)))
+			.count()
 	}
 
 	/// # Track Slice.

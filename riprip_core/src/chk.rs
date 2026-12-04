@@ -16,9 +16,10 @@ use crate::{
 };
 use crc32fast::Hasher as Crc;
 use cdtoc::{
+	AccurateRipTrackChecksums,
+	CtdbTrackChecksums,
 	Toc,
 	Track,
-	CtdbTrackChecksums,
 };
 use dactyl::traits::NiceInflection;
 use std::{
@@ -44,7 +45,6 @@ const CTDB_WIGGLE_SAMPLES: usize = SAMPLE_OVERREAD as usize;
 
 
 
-#[expect(clippy::option_if_let_else, reason = "No.")]
 /// # Verify w/ AccurateRip.
 ///
 /// This will download and cache the checksums from AccurateRip's servers, then
@@ -65,30 +65,13 @@ const CTDB_WIGGLE_SAMPLES: usize = SAMPLE_OVERREAD as usize;
 /// AccurateRip is pressing-specific and their database only accepts
 /// submissions from two Windows-only programs, so the match pool is limited
 /// compared to CUETools.
-pub(crate) fn chk_accuraterip(toc: &Toc, track: Track, data: &[RipSample])
+pub(crate) fn chk_accuraterip(toc: &Toc, track: Track, data: &[RipSample], quiet: bool)
 -> Option<(u8, u8)> {
 	// Short-circuit: does not apply to HTOA.
 	if track.is_htoa() { return None; }
 
 	// Fetch/cache the checksums.
-	let ar = toc.accuraterip_id();
-	let dst = cache_path(format!("{CACHE_SCRATCH}/{}__chk-ar.bin", cache_prefix(toc))).ok()?;
-	let chk = fetch(&dst, Some(ar.checksum_url()))
-		.and_then(|chk|
-			if let Ok(v) = ar.parse_checksums(&chk) { Some(v) }
-			else {
-				log!(@trace [chk] "Failed to parse AccurateRip reference checksums.");
-				None
-			}
-		)
-		.and_then(|mut chk| {
-			let idx = usize::from(track.number() - 1);
-			if idx < chk.len() { Some(chk.remove(idx)) }
-			else {
-				log!(@trace [chk] "AccurateRip checksums do not contain track {idx}.");
-				None
-			}
-		})?;
+	let chk = fetch_accuraterip_checksums(toc, track, quiet)?;
 
 	// Figure out which samples we need to crunch.
 	let pos = track.position();
@@ -99,11 +82,13 @@ pub(crate) fn chk_accuraterip(toc: &Toc, track: Track, data: &[RipSample])
 		if pos.is_last() { data.len().saturating_sub(usize::from(SAMPLES_PER_SECTOR) * 5 + 1) }
 		else { data.len() };
 	if end <= start {
-		log!(
-			@trace [start, end]
-			"Track {} is not long enough for AccurateRip checksumming.",
-			track.number(),
-		);
+		if ! quiet {
+			log!(
+				@trace [start, end]
+				"Track {} is not long enough for AccurateRip checksumming.",
+				track.number(),
+			);
+		}
 		return None;
 	}
 
@@ -139,18 +124,20 @@ pub(crate) fn chk_accuraterip(toc: &Toc, track: Track, data: &[RipSample])
 		chk.get(&crc1).copied().map_or(0, NonZeroU8::get),
 		chk.get(&crc2).copied().map_or(0, NonZeroU8::get),
 	);
-	log!(
-		@debug
-		"AccurateRip v1 checksum {crc1:08x} has {} (track {}).",
-		out.0.nice_inflect("match", "matches"),
-		track.number(),
-	);
-	log!(
-		@debug
-		"AccurateRip v2 checksum {crc2:08x} has {} (track {}).",
-		out.1.nice_inflect("match", "matches"),
-		track.number(),
-	);
+	if ! quiet {
+		log!(
+			@debug
+			"AccurateRip v1 checksum {crc1:08x} has {} (track {}).",
+			out.0.nice_inflect("match", "matches"),
+			track.number(),
+		);
+		log!(
+			@debug
+			"AccurateRip v2 checksum {crc2:08x} has {} (track {}).",
+			out.1.nice_inflect("match", "matches"),
+			track.number(),
+		);
+	}
 
 	// Return the matches, if any.
 	Some(out)
@@ -191,34 +178,13 @@ pub(crate) fn chk_accuraterip(toc: &Toc, track: Track, data: &[RipSample])
 /// Also of note: CUETools submissions are published more or less immediately
 /// and require no second opinion, so this method will return `0` for any value
 /// less than `2` to avoid confusion.
-pub(crate) fn chk_ctdb(toc: &Toc, track: Track, data: &[RipSample])
+pub(crate) fn chk_ctdb(toc: &Toc, track: Track, data: &[RipSample], quiet: bool)
 -> Option<u16> {
 	// Short-circuit: does not apply to HTOA.
 	if track.is_htoa() { return None; }
 
 	// Fetch/cache the checksums.
-	let dst = ctdb_lookup_path(toc).ok()?;
-	let mut chk =fetch(&dst, Some(toc.ctdb_checksum_url()))
-		.and_then(|chk| {
-			if
-				let Ok(chk2) = std::str::from_utf8(&chk) &&
-				let Ok(v) = toc.ctdb_parse_checksums(chk2)
-			{
-				Some(v)
-			}
-			else {
-				log!(@trace [chk] "Unable to parse CUETools reference checksums.");
-				None
-			}
-		})
-		.and_then(|mut chk| {
-			let idx = usize::from(track.number() - 1);
-			if idx < chk.len() { Some(chk.remove(idx)) }
-			else {
-				log!(@trace [chk] "CUETools checksums do not contain track {idx}.");
-				None
-			}
-		})?;
+	let mut chk = fetch_ctdb_checksums(toc, track, quiet)?;
 
 	// Our data range is the track with ten extra sectors on either end. We
 	// need to keep that padding in byte form, as well as the portions of the
@@ -247,11 +213,13 @@ pub(crate) fn chk_ctdb(toc: &Toc, track: Track, data: &[RipSample])
 	// Before we start slicing, make sure there is at least one sector's worth
 	// of data to shove in the middle, or it's too short to bother with.
 	if data.len() < prefix + suffix + usize::from(SAMPLES_PER_SECTOR) {
-		log!(
-			@trace [data.len()]
-			"Track {} is not long enough for CUETools checksumming.",
-			track.number(),
-		);
+		if ! quiet {
+			log!(
+				@trace [data.len()]
+				"Track {} is not long enough for CUETools checksumming.",
+				track.number(),
+			);
+		}
 		return None;
 	}
 
@@ -282,12 +250,14 @@ pub(crate) fn chk_ctdb(toc: &Toc, track: Track, data: &[RipSample])
 	// Check it!
 	if let Some(v) = chk.remove(&crc) {
 		confidence += v.get();
-		log!(
-			@debug
-			"CUETools checksum {crc:08x} has {} (track {}).",
-			v.nice_inflect("match", "matches"),
-			track.number(),
-		);
+		if ! quiet {
+			log!(
+				@debug
+				"CUETools checksum {crc:08x} has {} (track {}).",
+				v.nice_inflect("match", "matches"),
+				track.number(),
+			);
+		}
 		if chk.is_empty() {
 			return Some(if confidence < 2 { 0 } else { confidence });
 		}
@@ -302,16 +272,18 @@ pub(crate) fn chk_ctdb(toc: &Toc, track: Track, data: &[RipSample])
 		s.spawn(|| chk_ctdb_neg(
 			track,
 			(ignore_first, ignore_last),
-			&start, &middle, &end,
+			(start.as_slice(), &middle, end.as_slice()),
 			&chk,
 			&confidence,
+			quiet,
 		));
 		s.spawn(|| chk_ctdb_pos(
 			track,
 			(ignore_first, ignore_last),
-			&start, &middle, &end,
+			(start.as_slice(), &middle, end.as_slice()),
 			&chk,
 			&confidence,
+			quiet,
 		));
 	});
 
@@ -319,7 +291,7 @@ pub(crate) fn chk_ctdb(toc: &Toc, track: Track, data: &[RipSample])
 	// than two, so to avoid confusion, we'll treat them as equivalent to no
 	// matches at all.
 	let confidence = confidence.into_inner();
-	if confidence == 0 {
+	if confidence == 0 && ! quiet {
 		log!(@debug "CUETools checksums for track {} yielded no match.", track.number());
 	}
 	Some(if confidence < 2 { 0 } else { confidence })
@@ -333,11 +305,10 @@ pub(crate) fn chk_ctdb(toc: &Toc, track: Track, data: &[RipSample])
 fn chk_ctdb_neg(
 	track: Track,
 	ignore: (usize, usize),
-	start: &[u8],
-	middle: &crc32fast::Hasher,
-	end: &[u8],
+	(start, middle, end): (&[u8], &crc32fast::Hasher, &[u8]),
 	chk: &Arc<Mutex<CtdbTrackChecksums>>,
 	confidence: &AtomicU16,
+	quiet: bool,
 ) {
 	for shift in 1..=CTDB_WIGGLE_SAMPLES {
 		// We're stepping in samples, but working in bytes.
@@ -356,13 +327,15 @@ fn chk_ctdb_neg(
 			if tmp.is_empty() { break; }
 			else if let Some(v) = tmp.remove(&crc) {
 				drop(tmp); // Be a good neighbor and drop the borrow ASAP.
-				log!(
-					@debug
-					"CUETools checksum {crc:08x} has {} (track {}, offset -{shift}).",
-					v.nice_inflect("match", "matches"),
-					track.number(),
-					shift=shift.wrapping_div(usize::from(BYTES_PER_SAMPLE)),
-				);
+				if ! quiet {
+					log!(
+						@debug
+						"CUETools checksum {crc:08x} has {} (track {}, offset -{shift}).",
+						v.nice_inflect("match", "matches"),
+						track.number(),
+						shift=shift.wrapping_div(usize::from(BYTES_PER_SAMPLE)),
+					);
+				}
 				confidence.fetch_add(v.get(), Relaxed);
 			}
 		}
@@ -376,11 +349,10 @@ fn chk_ctdb_neg(
 fn chk_ctdb_pos(
 	track: Track,
 	ignore: (usize, usize),
-	start: &[u8],
-	middle: &crc32fast::Hasher,
-	end: &[u8],
+	(start, middle, end): (&[u8], &crc32fast::Hasher, &[u8]),
 	chk: &Arc<Mutex<CtdbTrackChecksums>>,
 	confidence: &AtomicU16,
+	quiet: bool,
 ) {
 	for shift in 1..=CTDB_WIGGLE_SAMPLES {
 		// We're stepping in samples, but working in bytes.
@@ -400,15 +372,84 @@ fn chk_ctdb_pos(
 			if tmp.is_empty() { break; }
 			else if let Some(v) = tmp.remove(&crc) {
 				drop(tmp); // Be a good neighbor and drop the borrow ASAP.
-				log!(
-					@debug
-					"CUETools checksum {crc:08x} has {} (track {}, offset +{shift}).",
-					v.nice_inflect("match", "matches"),
-					track.number(),
-					shift=shift.wrapping_div(usize::from(BYTES_PER_SAMPLE)),
-				);
+				if ! quiet {
+					log!(
+						@debug
+						"CUETools checksum {crc:08x} has {} (track {}, offset +{shift}).",
+						v.nice_inflect("match", "matches"),
+						track.number(),
+						shift=shift.wrapping_div(usize::from(BYTES_PER_SAMPLE)),
+					);
+				}
 				confidence.fetch_add(v.get(), Relaxed);
 			}
 		}
 	}
+}
+
+#[expect(clippy::option_if_let_else, reason = "No.")]
+#[must_use]
+/// # Fetch/Parse AccurateRip Checksums.
+fn fetch_accuraterip_checksums(
+	toc: &Toc,
+	track: Track,
+	quiet: bool,
+) -> Option<AccurateRipTrackChecksums> {
+	let ar = toc.accuraterip_id();
+	let dst = cache_path(format!("{CACHE_SCRATCH}/{}__chk-ar.bin", cache_prefix(toc))).ok()?;
+	fetch(&dst, Some(ar.checksum_url()))
+		.and_then(|chk|
+			if let Ok(v) = ar.parse_checksums(&chk) { Some(v) }
+			else {
+				if ! quiet {
+					log!(@trace [chk] "Failed to parse AccurateRip reference checksums.");
+				}
+				None
+			}
+		)
+		.and_then(|mut chk| {
+			let idx = usize::from(track.number() - 1);
+			if idx < chk.len() { Some(chk.remove(idx)) }
+			else {
+				if ! quiet {
+					log!(@trace [chk] "AccurateRip checksums do not contain track {idx}.");
+				}
+				None
+			}
+		})
+}
+
+#[must_use]
+/// # Fetch/Parse CTDB Checksums.
+fn fetch_ctdb_checksums(
+	toc: &Toc,
+	track: Track,
+	quiet: bool,
+) -> Option<CtdbTrackChecksums> {
+	let dst = ctdb_lookup_path(toc).ok()?;
+	fetch(&dst, Some(toc.ctdb_checksum_url()))
+		.and_then(|chk| {
+			if
+				let Ok(chk2) = std::str::from_utf8(&chk) &&
+				let Ok(v) = toc.ctdb_parse_checksums(chk2)
+			{
+				Some(v)
+			}
+			else {
+				if ! quiet {
+					log!(@trace [chk] "Unable to parse CUETools reference checksums.");
+				}
+				None
+			}
+		})
+		.and_then(|mut chk| {
+			let idx = usize::from(track.number() - 1);
+			if idx < chk.len() { Some(chk.remove(idx)) }
+			else {
+				if ! quiet {
+					log!(@trace [chk] "CUETools checksums do not contain track {idx}.");
+				}
+				None
+			}
+		})
 }

@@ -147,7 +147,6 @@ impl fmt::Display for RipOptions {
 
 		// All the easy stuff.
 		if self.backwards() { f.write_str("--backwards ")?; }
-		if self.ctdb_repair() { f.write_str("--ctdb-repair ")?; }
 		if let Some(cache) = self.cache {
 			write!(f, "-c{cache} ")?;
 		}
@@ -440,6 +439,15 @@ impl RipOptions {
 		"",
 		"The default is `false`.",
 	);
+
+	#[must_use]
+	/// # Safe (State) Mode.
+	///
+	/// Enable `resume` and disable `reset`, so that if a state file is opened
+	/// no changes are made to it.
+	pub const fn preserve_data(self) -> Self {
+		self.with_resume(true).with_reset(false)
+	}
 }
 
 
@@ -455,21 +463,21 @@ macro_rules! get_flag {
 
 /// # Getters.
 impl RipOptions {
-	get_flag!(backwards, FLAG_BACKWARDS, "Rip Backwards");
+	get_flag!(backwards,   FLAG_BACKWARDS,   "Rip Backwards");
 	get_flag!(ctdb_repair, FLAG_CTDB_REPAIR, "Attempt CTDB Repair");
-	get_flag!(strict, FLAG_STRICT, "Strict C2 Error Pointers");
-	get_flag!(flip_flop, FLAG_FLIP_FLOP, "Alternate Rip Read Order");
-	get_flag!(reset, FLAG_RESET, "Reset Counts");
-	get_flag!(resume, FLAG_RESUME, "Resume Previous Rip");
-	get_flag!(sync, FLAG_SYNC, "Subchannel Sync");
-	get_flag!(verbose, FLAG_VERBOSE, "Verbose (Log) Mode");
+	get_flag!(strict,      FLAG_STRICT,      "Strict C2 Error Pointers");
+	get_flag!(flip_flop,   FLAG_FLIP_FLOP,   "Alternate Rip Read Order");
+	get_flag!(reset,       FLAG_RESET,       "Reset Counts");
+	get_flag!(resume,      FLAG_RESUME,      "Resume Previous Rip");
+	get_flag!(sync,        FLAG_SYNC,        "Subchannel Sync");
+	get_flag!(verbose,     FLAG_VERBOSE,     "Verbose (Log) Mode");
 
 	#[must_use]
 	/// # All Tracks?
 	///
 	/// Returns `true` if the full album is up for rip.
-	pub const fn all_tracks(&self, toc: &Toc) -> bool {
-		TrackNumSet::eq(&self.tracks, &TrackNumSet::from_toc(toc, true))
+	pub const fn all_tracks(&self, toc: &Toc, htoa: bool) -> bool {
+		TrackNumSet::from_toc(toc, htoa).difference(&self.tracks).is_empty()
 	}
 
 	#[must_use]
@@ -653,11 +661,11 @@ mod test {
 
 		t_flags!("backwards", with_backwards, backwards);
 		t_flags!("flip_flop", with_flip_flop, flip_flop);
-		t_flags!("reset", with_reset, reset);
-		t_flags!("resume", with_resume, resume);
-		t_flags!("strict", with_strict, strict);
-		t_flags!("sync", with_sync, sync);
-		t_flags!("verbose", with_verbose, verbose);
+		t_flags!("reset",     with_reset,     reset);
+		t_flags!("resume",    with_resume,    resume);
+		t_flags!("strict",    with_strict,    strict);
+		t_flags!("sync",      with_sync,      sync);
+		t_flags!("verbose",   with_verbose,   verbose);
 	}
 
 	#[test]

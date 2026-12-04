@@ -258,6 +258,8 @@ impl RepairSession {
 		killed: KillSwitch,
 		refresh: TrackNumSet,
 	) -> Option<RepairResult> {
+		log!(@debug "Attempting automatic repair.");
+
 		let frames = toc.duration().samples() as usize;
 		let Some(geometry) = Geometry::new(frames) else {
 			log!(@trace [frames] "Unsupported repair geometry length.");
@@ -316,7 +318,7 @@ impl RepairSession {
 
 		log!(
 			@trace
-			"CTDB repair verified {} at offset {:+} frames.",
+			"Tentatively verified {} at offset {:+} frames.",
 			repair.corrections().len().nice_inflect("corrected channel word", "corrected channel words"),
 			repair.offset(),
 		);
@@ -394,12 +396,7 @@ impl Audio {
 			let start = quality.len();
 			boundaries.push(start);
 
-			let state = RipState::new(
-				toc,
-				track,
-				&opts.with_resume(true).with_reset(false),
-			).ok()?;
-
+			let state = RipState::new(toc, track, &opts.preserve_data()).ok()?;
 			let samples = state.track_slice();
 
 			// This should never happen.
@@ -413,7 +410,7 @@ impl Audio {
 				return None;
 			}
 
-			let (ar, ctdb) = verify_track(track, &state);
+			let (ar, ctdb) = verify_track(track, &state, true);
 			let trusted_ar = ar.is_some_and(|(a, b)| a.max(b) >= min_conf);
 			let trusted_ctdb = ctdb.is_some_and(|confidence| confidence >= u16::from(min_conf));
 			for (at, sample) in samples.iter().enumerate() {
