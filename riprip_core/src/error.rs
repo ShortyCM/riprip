@@ -117,8 +117,7 @@ UNUSUAL SETTINGS:"), ansi!((dim, violet) "
                       ---------------------------------------------------------"), "
         --no-ctdb-repair
                       Do not try to correct complete-but-inaccurate rips using
-                      parity data from the CUETools database. Only applies when
-                      ripping the full disc.", ansi!((dim, violet) "
+                      parity data from the CUETools database.", ansi!((dim, violet) "
                       ---------------------------------------------------------"), "
         --sync        Confirm sector positioning with subchannel data (when
                       available) to make sure the drive is actually reading
