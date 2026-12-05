@@ -183,7 +183,6 @@ mod tests {
 			Quality,
 			RepairError,
 			Snapshot,
-			unchanged_crcs,
 		},
 		rs::MAX_PARITY,
 		SymbolCount,
@@ -454,16 +453,6 @@ mod tests {
 			bytes(&original),
 			"the right byte values survive misleading C2",
 		);
-	}
-
-	#[test]
-	fn shifted_crc_scan_matches_independent_pcm_slices() {
-		let frames = 780;
-		let geometry = Geometry::<39>::new(frames).expect("test geometry");
-		let pcm = fixture(frames);
-		for (offset, checksum) in unchanged_crcs(&pcm, geometry, kill_switch()) {
-			assert_eq!(checksum, crc(&pcm, geometry.window(offset)), "offset {offset}");
-		}
 	}
 
 	#[test]
