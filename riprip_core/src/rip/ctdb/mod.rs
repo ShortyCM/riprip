@@ -20,6 +20,7 @@ use crate::{
 	SAMPLES_PER_SECTOR,
 };
 use cdtoc::{
+	CtdbParitySettings,
 	Toc,
 	Track,
 	TrackNumSet,
@@ -50,7 +51,7 @@ use tempfile::TempDir;
 /// # CTDB Stride in Stereo Frames.
 ///
 /// Ten sectors worth of stereo samples, i.e. `5880`.
-const STRIDE:  NonZeroU16 = cdtoc::CtdbParitySettings::STRIDE;
+const STRIDE:  NonZeroU16 = CtdbParitySettings::STRIDE;
 
 
 
@@ -210,14 +211,9 @@ impl RepairSession {
 			let mut max = NonZeroU16::MIN;
 			for e in &entries {
 				let confidence = e.confidence();
-				if confidence < min { min = confidence; }
-				if confidence > max { max = confidence; }
-				if
-					matches!(max_roots, SymbolCount::Eight) &&
-					e.reference().npar().get() == 16
-				{
-					max_roots = SymbolCount::Sixteen;
-				}
+				min = NonZeroU16::min(min, confidence);
+				max = NonZeroU16::max(max, confidence);
+				max_roots = SymbolCount::max(max_roots, SymbolCount::from_entry(e));
 			}
 
 			log!(
@@ -465,7 +461,7 @@ impl Audio {
 
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 /// # Symbol Count.
 ///
 /// This enum represents the two possible "npar" sizes supported by repair,
@@ -480,6 +476,31 @@ enum SymbolCount {
 
 	/// # Sixteen.
 	Sixteen = 16,
+}
+
+impl SymbolCount {
+	#[must_use]
+	/// # From CTDB Lookup Entry.
+	const fn from_entry(e: &Entry) -> Self {
+		Self::from_parity_settings(e.reference())
+	}
+
+
+	#[must_use]
+	/// # From CTDB Parity Settings.
+	const fn from_parity_settings(settings: &CtdbParitySettings) -> Self {
+		match settings {
+			CtdbParitySettings::Npar8(_) => Self::Eight,
+			CtdbParitySettings::Npar16(_) => Self::Sixteen,
+		}
+	}
+
+	#[must_use]
+	/// # Max (const).
+	const fn max(a: Self, b: Self) -> Self {
+		if (a as u8) < (b as u8) { b }
+		else { a }
+	}
 }
 
 
