@@ -60,21 +60,25 @@ static LOG: [u16; ORDER + 1] = {
 pub(super) struct Field;
 
 impl Field {
+	#[must_use]
 	/// # Evaluate the Primitive Element to the Given Power.
 	pub(super) const fn alpha(power: usize) -> u16 { EXP[power % ORDER] }
 
+	#[must_use]
 	/// # Multiply by a Power of the Primitive Element.
 	pub(super) const fn mul_alpha(value: u16, power: usize) -> u16 {
 		if value == 0 { 0 }
 		else { EXP[LOG[value as usize] as usize + power % ORDER] }
 	}
 
+	#[must_use]
 	/// # Multiply Field Elements.
 	const fn mul(a: u16, b: u16) -> u16 {
 		if a == 0 || b == 0 { 0 }
 		else { EXP[LOG[a as usize] as usize + LOG[b as usize] as usize] }
 	}
 
+	#[must_use]
 	/// # Divide by a Nonzero Field Element.
 	const fn div(a: u16, b: u16) -> u16 {
 		debug_assert!(b != 0, "Bug: field division by zero.");
@@ -84,6 +88,7 @@ impl Field {
 	}
 
 	#[expect(clippy::cast_possible_truncation, reason = "False positive.")]
+	#[must_use]
 	/// # Fixed Field Multiplication For 2-Byte Lookups.
 	pub(super) const fn multiplier(factor: u16) -> [[u16; 256]; 2] {
 		let mut tables = [[0_u16; 256]; 2];
@@ -99,6 +104,7 @@ impl Field {
 		tables
 	}
 
+	#[must_use]
 	/// # Decode.
 	///
 	/// Find errors in a shortened codeword whose first word has degree
@@ -207,6 +213,7 @@ impl Field {
 		Some(changes)
 	}
 
+	#[must_use]
 	/// # Splits.
 	///
 	/// Every valid locator divides `x^(2^16) + x`. Check this invariant before
@@ -237,6 +244,7 @@ impl Field {
 		polynomial[..degree].iter().all(|&term| term == 0)
 	}
 
+	#[must_use]
 	/// # Berlekamp–Massey Shortest Recurrence.
 	///
 	/// Find and return the shortest recurrence for a sequence of field elements.

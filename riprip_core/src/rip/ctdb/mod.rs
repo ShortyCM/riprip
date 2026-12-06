@@ -20,6 +20,7 @@ use crate::{
 	SAMPLES_PER_SECTOR,
 };
 use cdtoc::{
+	CtdbParityData,
 	CtdbParitySettings,
 	Toc,
 	Track,
@@ -181,11 +182,6 @@ pub(super) struct RepairSession {
 	/// # CTDB Entries w/ Parity.
 	entries: Vec<Entry>,
 
-	/// # Max Roots.
-	///
-	/// The largest symbol count among the entries.
-	max_roots: SymbolCount,
-
 	/// # Last Error.
 	///
 	/// This holds the last error returned by `RepairSession::check`, if any.
@@ -206,14 +202,12 @@ impl RepairSession {
 		if ! opts.ctdb_repair() { return None; }
 
 		if let Some(entries) = Entry::lookup(toc, opts) {
-			let mut max_roots = SymbolCount::Eight;
 			let mut min = NonZeroU16::MAX;
 			let mut max = NonZeroU16::MIN;
 			for e in &entries {
 				let confidence = e.confidence();
 				min = NonZeroU16::min(min, confidence);
 				max = NonZeroU16::max(max, confidence);
-				max_roots = SymbolCount::max(max_roots, SymbolCount::from_entry(e));
 			}
 
 			log!(
@@ -228,7 +222,6 @@ impl RepairSession {
 
 			Some(Self {
 				entries,
-				max_roots,
 				error: None,
 			})
 		}
@@ -265,7 +258,6 @@ impl RepairSession {
 			geometry,
 			&audio.pcm,
 			&audio.quality,
-			self.max_roots(),
 			killed,
 		)?;
 		let (entry, repair) = match find_repair(&snapshot, entries, killed) {
@@ -319,13 +311,6 @@ impl RepairSession {
 	pub(super) fn parity_exists(toc: &Toc, opts: &RipOptions) -> bool {
 		Entry::lookup(toc, opts).is_some()
 	}
-
-	#[must_use]
-	/// # Max Roots.
-	///
-	/// Return the maximum symbol count among the entries. This should always
-	/// be eight or sixteen.
-	const fn max_roots(&self) -> SymbolCount { self.max_roots }
 }
 
 
@@ -460,51 +445,6 @@ impl Audio {
 
 
 
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-/// # Symbol Count.
-///
-/// This enum represents the two possible "npar" sizes supported by repair,
-/// plus a third used only by some deconstructed unit tests.
-enum SymbolCount {
-	#[cfg(test)]
-	/// # Four.
-	Four = 4,
-
-	/// # Eight.
-	Eight = 8,
-
-	/// # Sixteen.
-	Sixteen = 16,
-}
-
-impl SymbolCount {
-	#[must_use]
-	/// # From CTDB Lookup Entry.
-	const fn from_entry(e: &Entry) -> Self {
-		Self::from_parity_settings(e.reference())
-	}
-
-
-	#[must_use]
-	/// # From CTDB Parity Settings.
-	const fn from_parity_settings(settings: &CtdbParitySettings) -> Self {
-		match settings {
-			CtdbParitySettings::Npar8(_) => Self::Eight,
-			CtdbParitySettings::Npar16(_) => Self::Sixteen,
-		}
-	}
-
-	#[must_use]
-	/// # Max (const).
-	const fn max(a: Self, b: Self) -> Self {
-		if (a as u8) < (b as u8) { b }
-		else { a }
-	}
-}
-
-
-
 /// # Find Repair.
 ///
 /// Evaluate eligible parity records and require agreement on the corrected PCM.
@@ -521,8 +461,11 @@ fn find_repair<'a>(
 	for entry in entries {
 		if killed.killed() { return Err(RepairError::Canceled); }
 
-		let parity = entry.parity_data();
-		let repair = match snapshot.find(entry, parity, killed) {
+		let find = match entry.parity_data() {
+			CtdbParityData::Npar8(v) => snapshot.find(entry, v, killed),
+			CtdbParityData::Npar16(v) => snapshot.find(entry, v, killed),
+		};
+		let repair = match find {
 			Ok(repair) => repair,
 
 			// Note but defer ambiguous errors until the end.
@@ -582,6 +525,7 @@ fn find_repair<'a>(
 	verified.ok_or(err)
 }
 
+#[must_use]
 /// # Matches WAV?
 ///
 /// Confirm a a previously-exported WAV contains the verified slice before
