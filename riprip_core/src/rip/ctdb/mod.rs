@@ -548,10 +548,30 @@ fn find_repair<'a>(
 		// If there was a previous match and it has different corrections than
 		// this one, note the ambiguity but continue the search.
 		if let Some((_, current)) = &verified {
-			if current.corrections() != repair.corrections() { ambiguous = true; }
+			if current.corrections() != repair.corrections() {
+				let syndrome = entry.reference().syndrome();
+				log!(
+					@trace [syndrome]
+					"Found conflicting parity candidate: entry {}, confidence {}, corrections {}.",
+					entry.id(),
+					entry.confidence(),
+					repair.corrections().len(),
+				);
+				ambiguous = true;
+			}
 		}
 		// Store this match for future comparison and/or return.
-		else { verified = Some((entry, repair)); }
+		else {
+			let syndrome = entry.reference().syndrome();
+			log!(
+				@trace [syndrome]
+				"Found parity candidate: entry {}, confidence {}, corrections {}.",
+				entry.id(),
+				entry.confidence(),
+				repair.corrections().len(),
+			);
+			verified = Some((entry, repair));
+		}
 	}
 
 	if ambiguous {
@@ -564,8 +584,8 @@ fn find_repair<'a>(
 
 /// # Matches WAV?
 ///
-/// Confirm a retained WAV contains the verified slice before skipping its
-/// reads.
+/// Confirm a a previously-exported WAV contains the verified slice before
+/// skipping the repair process for it.
 fn matches_wave(path: &Path, frames: usize, start: usize, pcm: &[u16]) -> Option<bool> {
 	use crate::rip::data::WAVE_HEADER;
 	use std::io::{
