@@ -137,9 +137,10 @@ impl Entry {
 #[cfg(test)]
 impl Entry {
 	/// # Mock Up Entry.
-	pub(super) fn test_record<const STRIDE: usize>(
+	pub(super) fn test_record(
 		pcm: &[u16],
-		geometry: super::repair::Geometry<STRIDE>,
+		geometry: super::repair::Geometry,
+		parity_data: CtdbParityData,
 		offset: isize,
 		split: usize,
 	) -> Self {
@@ -166,7 +167,7 @@ impl Entry {
 				(split..pcm.len() / 2, crc(pcm, pivot..window.end)),
 			],
 			reference: CtdbParitySettings::Npar8([0_u16; 8]),
-			parity_data: CtdbParityData::Npar8(Box::from([0_u16; 94_080])),
+			parity_data,
 		}
 	}
 }

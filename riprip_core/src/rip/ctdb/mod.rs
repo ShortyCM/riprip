@@ -20,7 +20,6 @@ use crate::{
 	SAMPLES_PER_SECTOR,
 };
 use cdtoc::{
-	CtdbParityData,
 	CtdbParitySettings,
 	Toc,
 	Track,
@@ -461,11 +460,7 @@ fn find_repair<'a>(
 	for entry in entries {
 		if killed.killed() { return Err(RepairError::Canceled); }
 
-		let find = match entry.parity_data() {
-			CtdbParityData::Npar8(v) => snapshot.find(entry, v, killed),
-			CtdbParityData::Npar16(v) => snapshot.find(entry, v, killed),
-		};
-		let repair = match find {
+		let repair = match snapshot.find(entry, killed) {
 			Ok(repair) => repair,
 
 			// Note but defer ambiguous errors until the end.

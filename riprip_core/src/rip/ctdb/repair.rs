@@ -2,6 +2,13 @@
 # Rip Rip Hooray: Repair (Interleaving, Offsets, and CRC)
 */
 
+use cdtoc::CtdbParityData;
+use crate::KillSwitch;
+use crc32fast::Hasher;
+use std::{
+	num::NonZeroU16,
+	ops::Range,
+};
 use super::{
 	lookup::Entry,
 	rs::{
@@ -9,12 +16,24 @@ use super::{
 		MAX_PARITY,
 	},
 };
-use crate::KillSwitch;
-use crc32fast::Hasher;
-use std::{
-	num::NonZeroU16,
-	ops::Range,
-};
+
+
+
+/// # CTDB Stride in Stereo Frames.
+///
+/// Ten sectors worth of stereo samples, i.e. `5880`.
+const STRIDE: usize = super::STRIDE.get() as usize;
+
+/// # Lanes.
+///
+/// There are two 16-bit lanes per stereo frame in a row.
+const LANES: usize = STRIDE * 2;
+
+/// # Syndromes Length.
+///
+/// There isn't a huge difference between npar8 and npar16, so we might
+/// as well just assume the latter to benefit from the hardcoded length.
+const SYNDROMES_LEN: usize = LANES * 16;
 
 
 
@@ -26,22 +45,18 @@ use std::{
 ///
 /// Note: at runtime, STRIDE is always/only 5880; the generic is just for
 /// testing.
-pub(super) struct Geometry<const STRIDE: usize = { super::STRIDE.get() as usize }> {
+pub(super) struct Geometry {
 	/// # Number of Complete Protected Rows.
 	rows: NonZeroU16,
 }
 
-impl<const STRIDE: usize> Geometry<STRIDE> {
+impl Geometry {
 	#[expect(clippy::cast_possible_truncation, reason = "False positive.")]
 	/// # New.
 	///
 	/// Determine the number of full protected rows in the audio image, given
 	/// the stride and total frame count.
 	pub(super) const fn new(frames: usize) -> Option<Self> {
-		const {
-			assert!(1 <= STRIDE && STRIDE <= 5880, "BUG: STRIDE must be 1..=5880.");
-		}
-
 		if
 			let Some(rows) = (frames / STRIDE).checked_sub(2) &&
 			rows + MAX_PARITY <= (u16::MAX as usize) &&
@@ -188,21 +203,9 @@ pub(crate) enum RepairError {
 /// # Repair State Snapshot.
 ///
 /// The reusable, unshifted syndromes and quality distribution of one snapshot.
-///
-/// Note: at runtime, STRIDE is always/only 5880, and all the other values are
-/// also always/only their defaults; the generics are just for testing.
-///
-/// TODO: drop all the derivable generics and const-asserts as soon as stable
-/// Rust lets us calculate them from STRIDE. This shit's _ridiculous_. Haha.
-pub(super) struct Snapshot<
-	'a,
-	const STRIDE: usize =         { super::STRIDE.get() as usize },
-	const LANES: usize =          { super::STRIDE.get() as usize * 2 },
-	const MAX_ALIGN: isize =      { super::STRIDE.get().cast_signed() as isize - 1 },
-	const MAX_PARITY_LEN: usize = { super::STRIDE.get() as usize * 2 * 16 },
-> {
+pub(super) struct Snapshot<'a> {
 	/// # Image Dimensions and Protected Window.
-	geometry: Geometry<STRIDE>,
+	geometry: Geometry,
 
 	/// # Original PCM.
 	///
@@ -215,7 +218,7 @@ pub(super) struct Snapshot<
 	quality: &'a [Quality],
 
 	/// # Unshifted Syndromes, in Wire Order.
-	syndromes: Box<[u16; MAX_PARITY_LEN]>,
+	syndromes: Box<[u16; SYNDROMES_LEN]>,
 
 	/// # Unshifted Quality Hints.
 	///
@@ -223,37 +226,28 @@ pub(super) struct Snapshot<
 	hints: Box<[LaneHints; STRIDE]>,
 }
 
-impl<'a,
-	const STRIDE: usize,
-	const LANES: usize,
-	const MAX_ALIGN: isize,
-	const MAX_PARITY_LEN: usize
-> Snapshot<'a, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN> {
+impl<'a> Snapshot<'a> {
+	/// # Max Repair Alignment (Absolute).
+	///
+	/// Parity records are checked for matches at the range of offsets between
+	/// ± `MAX_ALIGN`.
+	const MAX_ALIGN: isize = STRIDE.cast_signed() - 1;
+
 	#[must_use]
 	/// # New Instance.
 	///
 	/// Evaluate each unshifted lane once, independent of the lookup entries.
 	pub(super) fn new(
-		geometry: Geometry<STRIDE>,
+		geometry: Geometry,
 		pcm: &'a [u16],
 		quality: &'a [Quality],
 		killed: KillSwitch,
 	) -> Option<Self> {
-		const {
-			assert!(
-				1 <= STRIDE && STRIDE <= 5880 &&
-				LANES == STRIDE * 2 &&
-				MAX_ALIGN == STRIDE.cast_signed() - 1 &&
-				MAX_PARITY_LEN == LANES * MAX_PARITY,
-				"BUG: invalid STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN combination."
-			);
-		}
-
 		let range = geometry.window(0);
 		let samples = &pcm.get(2 * range.start..2 * range.end)?;
 
 		// Sort out the symbols.
-		let mut syndromes = vec![0_u16; MAX_PARITY_LEN];
+		let mut syndromes = vec![0_u16; SYNDROMES_LEN];
 		for (root, sums) in syndromes.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
 			if killed.killed() { return None; }
 
@@ -266,7 +260,7 @@ impl<'a,
 				}
 			}
 		}
-		let syndromes: Box<[u16; MAX_PARITY_LEN]> = syndromes.try_into().ok()?;
+		let syndromes: Box<[u16; SYNDROMES_LEN]> = syndromes.try_into().ok()?;
 
 		// Sort out the hints.
 		let mut hints = vec![LaneHints::default(); STRIDE];
@@ -283,29 +277,13 @@ impl<'a,
 	/// # Find Alignment.
 	///
 	/// Find an alignment whose corrections satisfy the published checksums.
-	pub(super) fn find<const PARITY_LEN: usize>(
+	pub(super) fn find(
 		&self,
 		entry: &Entry,
-		reference: &[u16; PARITY_LEN],
 		killed: KillSwitch,
 	) -> Result<Repair, RepairError> {
-		const {
-			assert!(
-				1 <= STRIDE && STRIDE <= 5880 &&
-				LANES == STRIDE * 2 &&
-				MAX_ALIGN == STRIDE.cast_signed() - 1 &&
-				MAX_PARITY_LEN == LANES * MAX_PARITY,
-				"BUG: invalid STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN combination."
-			);
-			assert!(
-				PARITY_LEN != 0 &&
-				PARITY_LEN.is_multiple_of(LANES) &&
-				PARITY_LEN / LANES <= 16,
-				"BUG: parity data must be multiple of 2 * STRIDE, with npar <= 16"
-			);
-		}
-
-		let offsets = std::iter::once(0).chain((1..=MAX_ALIGN).flat_map(|n| [n, -n]));
+		let offsets = std::iter::once(0).chain((1..=Self::MAX_ALIGN).flat_map(|n| [n, -n]));
+		let reference = entry.parity_data();
 		let mut verified: Option<Repair> = None;
 		let mut reason = RepairError::Alignment;
 		for offset in offsets {
@@ -357,29 +335,13 @@ impl<'a,
 	/// # Make Candidate!
 	///
 	/// Assemble a complete candidate at one alignment.
-	fn solve<const PARITY_LEN: usize>(
+	fn solve(
 		&self,
 		offset: isize,
-		reference: &[u16; PARITY_LEN],
+		reference: &CtdbParityData,
 		hints: Hints,
 		killed: KillSwitch,
 	) -> Option<Vec<(usize, u16)>> {
-		const {
-			assert!(
-				1 <= STRIDE && STRIDE <= 5880 &&
-				LANES == STRIDE * 2 &&
-				MAX_ALIGN == STRIDE.cast_signed() - 1 &&
-				MAX_PARITY_LEN == LANES * MAX_PARITY,
-				"BUG: invalid STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN combination."
-			);
-			assert!(
-				PARITY_LEN != 0 &&
-				PARITY_LEN.is_multiple_of(LANES) &&
-				PARITY_LEN / LANES <= 16,
-				"BUG: parity data must be multiple of 2 * STRIDE, with npar <= 16"
-			);
-		}
-
 		let start = self.geometry.window(offset).start * 2;
 		let mut corrections = Vec::new();
 		for frame in 0..STRIDE {
@@ -410,18 +372,7 @@ impl<'a,
 		offset: isize,
 		f: impl FnOnce(&LaneHints) -> T,
 	) -> T {
-		const {
-			assert!(
-				1 <= STRIDE && STRIDE <= 5880 &&
-				LANES == STRIDE * 2 &&
-				MAX_ALIGN == STRIDE.cast_signed() - 1 &&
-				MAX_PARITY_LEN == LANES * MAX_PARITY,
-				"BUG: invalid STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN combination."
-			);
-		}
-
-		let shifted = STRIDE.saturating_add_signed(offset) // Offset is ± Self::MAX_ALIGN.
-			+ frame;
+		let shifted = STRIDE.saturating_add_signed(offset) + frame;
 		let lane = shifted % STRIDE;
 		let hint = &self.hints[lane];
 		let rollover = (shifted / STRIDE).cast_signed() - 1;
@@ -441,39 +392,34 @@ impl<'a,
 	/// # Decode Lane.
 	///
 	/// Recover one lane without modifying the underlying samples.
-	fn decode_lane<const PARITY_LEN: usize>(
+	fn decode_lane(
 		&self,
 		lane: usize,
 		offset: isize,
-		reference: &[u16; PARITY_LEN],
+		reference: &CtdbParityData,
 		hint: &LaneHints,
 		order: Hints,
 	) -> Option<Vec<(usize, u16)>> {
-		const {
-			assert!(
-				1 <= STRIDE && STRIDE <= 5880 &&
-				LANES == STRIDE * 2 &&
-				MAX_ALIGN == STRIDE.cast_signed() - 1 &&
-				MAX_PARITY_LEN == LANES * MAX_PARITY,
-				"BUG: invalid STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN combination."
-			);
-			assert!(
-				PARITY_LEN != 0 &&
-				PARITY_LEN.is_multiple_of(LANES) &&
-				PARITY_LEN / LANES <= MAX_PARITY,
-				"BUG: parity data must be multiple of 2 * STRIDE, with npar <= 16"
-			);
-		}
-
-		let roots = SymbolCount::from_parity::<LANES, PARITY_LEN>();
+		let roots = SymbolCount::from_parity(reference);
 		let window = self.geometry.window(offset);
 		let start = window.start * 2 + lane;
 		let first_frame = start / 2;
-		let mut delta = [0; MAX_PARITY];
-		for (diff, root) in delta[..=roots as usize].iter_mut().zip(SymbolCount::ALL) {
-			*diff = self.shifted_syndrome(root, start) ^ reference[(root as usize) * LANES + lane];
+
+		// Convert the parity to a slice and double-check the length, more as
+		// a reminder to the compiler than an indication it might fail.
+		let slice = reference.as_slice();
+		if slice.len() <= (roots as usize) * LANES + lane {
+			std::hint::cold_path();
+			return None;
 		}
 
+		// Build up the delta.
+		let mut delta = [0; MAX_PARITY];
+		for (diff, root) in delta[..=roots as usize].iter_mut().zip(SymbolCount::ALL) {
+			*diff = self.shifted_syndrome(root, start) ^ slice[(root as usize) * LANES + lane];
+		}
+
+		// Sort out the hints.
 		let erased = hint.erased.get(..hint.erasures);
 		let suspect =
 			if hint.suspects == hint.erasures { None }
@@ -484,6 +430,8 @@ impl<'a,
 			Hints::Unknown => [unknown, erased.filter(|_| hint.erasures != 0), suspect],
 			Hints::Suspect => [suspect, erased.filter(|_| hint.erasures != 0), unknown],
 		};
+
+		// Decode.
 		orders.into_iter().flatten().find_map(|rows| {
 			Field::decode(&delta[..=roots as usize], self.geometry.rows(), rows)
 				.filter(|patch| patch.iter().all(|&(row, _)| {
@@ -582,9 +530,9 @@ impl LaneHints {
 	///
 	/// Return a copy of the lane hints with the edge row into or out of a
 	/// shifted lane replaced.
-	const fn shifted<const STRIDE: usize>(
+	const fn shifted(
 		&self,
-		geometry: Geometry<STRIDE>,
+		geometry: Geometry,
 		rollover: isize,
 		before: Quality,
 		first: Quality,
@@ -597,8 +545,8 @@ impl LaneHints {
 		/// at most its first or last element.
 		///
 		/// This method returns a new set and count, shifted accordingly.
-		const fn map<const STRIDE: usize>(
-			geometry: Geometry<STRIDE>,
+		const fn map(
+			geometry: Geometry,
 			rollover: isize,
 			rows: &[usize; LaneHints::LEN],
 			count: usize,
@@ -678,21 +626,11 @@ macro_rules! symbols {
 			const ALL: [Self; MAX_PARITY] = [ $( Self::$k, )+ ];
 
 			#[must_use]
-			/// # From Parity Data Length and Lanes.
-			const fn from_parity<const LANES: usize, const PARITY_LEN: usize>() -> Self {
-				const {
-					assert!(
-						PARITY_LEN != 0 &&
-						PARITY_LEN.is_multiple_of(LANES) &&
-						1 <= PARITY_LEN / LANES &&
-						PARITY_LEN / LANES <= 16,
-						"BUG: parity data must be multiple of LANES, with npar <= 16"
-					);
-				}
-
-				match PARITY_LEN / LANES - 1 {
-					$( $v => Self::$k, )+
-					_ => unreachable!(),
+			/// # From Parity Data.
+			const fn from_parity(data: &CtdbParityData) -> Self {
+				match data {
+					CtdbParityData::Npar8(_) => Self::Num08,
+					CtdbParityData::Npar16(_) => Self::Num16,
 				}
 			}
 		}
@@ -812,10 +750,12 @@ mod tests {
 		LazyLock,
 	};
 	use super::{
+		CtdbParityData,
 		Geometry,
+		LANES,
 		Quality,
 		Snapshot,
-		SymbolCount,
+		STRIDE,
 	};
 
 	/// # Pseudo Killswitch Bool.
@@ -823,18 +763,6 @@ mod tests {
 
 	/// # Samples Per Sector.
 	const SECTOR: usize = SAMPLES_PER_SECTOR as usize;
-
-	/// # Stride.
-	const STRIDE: usize = super::super::STRIDE.get() as usize;
-
-	/// # Lanes.
-	const LANES: usize = STRIDE * 2;
-
-	/// # Max Align.
-	const MAX_ALIGN: isize = STRIDE.cast_signed() - 1;
-
-	/// # Parity Data Length at npar 16.
-	const MAX_PARITY_LEN: usize = LANES * 16;
 
 	/// # Two Seconds of Frames.
 	const FRAMES: usize = 2_usize * FRAMES_PER_SECOND as usize * SECTOR;
@@ -873,9 +801,9 @@ mod tests {
 	/// # Reference Syndrome.
 	///
 	/// Build wire-order syndromes by summing columns of the parity check matrix.
-	fn reference<const STRIDE: usize, const PARITY_LEN: usize>(
+	fn reference<const PARITY_LEN: usize>(
 		pcm: &[u16],
-		geometry: Geometry<STRIDE>,
+		geometry: Geometry,
 		offset: isize,
 	) -> Box<[u16; PARITY_LEN]> {
 		const {
@@ -913,19 +841,12 @@ mod tests {
 		// Simulate two tracks.
 		const SPLIT: usize = FRAMES / 2;
 
-		// Generate some audio.
+		// Generate some audio and parity.
 		let geometry = Geometry::new(FRAMES).unwrap();
 		let audio = fixture(FRAMES);
 
 		// Test corrections with negative, positive, and no offsets.
 		for offset in [0, -173, 191] {
-			// Mock up an entry with two nearly-equal tracks.
-			let entry = Entry::test_record(&audio, geometry, offset, SPLIT);
-
-			// Generate parity with npar 8 and 16.
-			let parity8 = reference::<STRIDE, {LANES * 8}>(&audio, geometry, offset);
-			let parity16 = reference::<STRIDE, {LANES * 16}>(&audio, geometry, offset);
-
 			// Mock up some damage.
 			let mut damaged = audio.clone();
 			let mut flags = vec![Quality::Likely; FRAMES];
@@ -941,21 +862,27 @@ mod tests {
 			}
 			damaged[2 * (SPLIT + 127)] ^= 0x080d;
 
-			// Make sure it's different.
+			// Check the damage. Haha.
 			assert_ne!(audio, damaged);
 
-			// Snapshot.
-			let Some(snapshot) = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
+			// Generate two different parity datasets with different symbol
+			// counts.
+			let parity8 = CtdbParityData::Npar8(reference::<{LANES * 8}>(&audio, geometry, offset));
+			let parity16 = CtdbParityData::Npar16(reference::<{LANES * 16}>(&audio, geometry, offset));
+
+			// Mock up an entry with the first parity data and snapshot.
+			let entry = Entry::test_record(&audio, geometry, parity8, offset, SPLIT);
+			let Some(snapshot) = Snapshot::new(
 				geometry,
 				&damaged,
 				&flags,
 				kill_switch(),
 			) else {
-				panic!("Snapshot::new at offset {offset:+} failed");
+				panic!("Snapshot::new at offset {offset:+}, npar 8 failed");
 			};
 
-			// Calculate npar8 repairs first.
-			let Ok(repair) = snapshot.find(&entry, &parity8, kill_switch()) else {
+			// Calculate repairs.
+			let Ok(repair) = snapshot.find(&entry, kill_switch()) else {
 				panic!("Snapshot::find at offset {offset:+}, npar 8 failed");
 			};
 
@@ -972,8 +899,19 @@ mod tests {
 			assert_eq!(audio, fixed);
 
 			// Repeat for npar16.
-			let Ok(repair) = snapshot.find(&entry, &parity16, kill_switch()) else {
-				panic!("Snapshot::find at offset {offset:+}, npar 16 failed");
+			let entry = Entry::test_record(&audio, geometry, parity16, offset, SPLIT);
+			let Some(snapshot) = Snapshot::new(
+				geometry,
+				&damaged,
+				&flags,
+				kill_switch(),
+			) else {
+				panic!("Snapshot::new at offset {offset:+}, npar 8 failed");
+			};
+
+			// Calculate repairs.
+			let Ok(repair) = snapshot.find(&entry, kill_switch()) else {
+				panic!("Snapshot::find at offset {offset:+}, npar 8 failed");
 			};
 
 			// Repair offset should match.
@@ -998,13 +936,7 @@ mod tests {
 		// Generate some audio and parity.
 		let geometry = Geometry::new(FRAMES).unwrap();
 		let audio = fixture(FRAMES);
-
-		let parity = reference::<STRIDE, {LANES * 8}>(&audio, geometry, 0);
-		assert_eq!(parity.len(), LANES * 8);
-		assert_eq!(
-			SymbolCount::from_parity::<LANES, {LANES * 8}>(),
-			SymbolCount::Num08,
-		);
+		let parity = CtdbParityData::Npar8(reference::<{LANES * 8}>(&audio, geometry, 0));
 
 		// Mock up some damage.
 		let mut damaged = audio.clone();
@@ -1017,8 +949,8 @@ mod tests {
 		flags[0] = Quality::Erasure;
 		flags[covered] = Quality::Trusted;
 
-		let mut entry = Entry::test_record(&audio, geometry, 0, SPLIT);
-		let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
+		let mut entry = Entry::test_record(&audio, geometry, parity, 0, SPLIT);
+		let snapshot = Snapshot::new(
 			geometry,
 			&damaged,
 			&flags,
@@ -1027,19 +959,19 @@ mod tests {
 
 		// The "trusted" quality flag should prevent a match.
 		assert_eq!(
-			snapshot.find(&entry, &parity, kill_switch()),
+			snapshot.find(&entry, kill_switch()),
 			Err(RepairError::Codeword),
 		);
 
 		// Change it to "erasure", though, and it should work.
 		flags[covered] = Quality::Erasure;
-		let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
+		let snapshot = Snapshot::new(
 			geometry,
 			&damaged,
 			&flags,
 			kill_switch(),
 		).unwrap();
-		let Ok(repair) = snapshot.find(&entry, &parity, kill_switch()) else {
+		let Ok(repair) = snapshot.find(&entry, kill_switch()) else {
 			panic!("Snapshot::find with erasure failed");
 		};
 		assert_eq!(repair.offset(), 0);
@@ -1051,7 +983,7 @@ mod tests {
 		let before = entry.disc_checksum();
 		entry.disc_checksum ^= 1;
 		assert_eq!(
-			snapshot.find(&entry, &parity, kill_switch()),
+			snapshot.find(&entry, kill_switch()),
 			Err(RepairError::Checksum),
 		);
 
@@ -1062,7 +994,7 @@ mod tests {
 		// Same with the track.
 		entry.checks[0].1 ^= 1;
 		assert_eq!(
-			snapshot.find(&entry, &parity, kill_switch()),
+			snapshot.find(&entry, kill_switch()),
 			Err(RepairError::Checksum),
 		);
 	}
@@ -1080,29 +1012,20 @@ mod tests {
 		let mut audio = vec![0; FRAMES];
 		audio[PAIRS + 2] = 0x7e55;
 		audio[PAIRS + 3] = 0x7e55;
-
-		let parity = reference::<STRIDE, {LANES * 16}>(&audio, geometry, 0);
-		assert_eq!(parity.len(), LANES * 16);
-		assert_eq!(
-			SymbolCount::from_parity::<LANES, {LANES * 16}>(),
-			SymbolCount::Num16,
-		);
-
-		// Mock up some damage.
-		let quality = vec![Quality::Likely; PAIRS];
+		let parity = CtdbParityData::Npar16(reference::<{LANES * 16}>(&audio, geometry, 0));
 
 		// Mock up an entry and calculate repair.
-		let entry = Entry::test_record(&audio, geometry, 0, SPLIT);
-		let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
+		let entry = Entry::test_record(&audio, geometry, parity, 0, SPLIT);
+		let snapshot = Snapshot::new(
 			geometry,
 			&[0; FRAMES],
-			&quality,
+			&[Quality::Likely; PAIRS],
 			kill_switch(),
 		).unwrap();
 
 		// Should be too ambiguous.
 		assert_eq!(
-			snapshot.find(&entry, &parity, kill_switch()),
+			snapshot.find(&entry, kill_switch()),
 			Err(RepairError::Ambiguous),
 		);
 	}
@@ -1112,14 +1035,8 @@ mod tests {
 		// Generate some audio and parity.
 		let geometry = Geometry::new(FRAMES).unwrap();
 		let audio = fixture(FRAMES);
-		let entry = Entry::test_record(&audio, geometry, 0, FRAMES / 2);
-		let parity = reference::<STRIDE, { LANES * 8 }>(&audio, geometry, 0);
-
-		assert_eq!(parity.len(), LANES * 8);
-		assert_eq!(
-			SymbolCount::from_parity::<LANES, { LANES * 8 }>(),
-			SymbolCount::Num08,
-		);
+		let parity = CtdbParityData::Npar8(reference::<{ LANES * 8 }>(&audio, geometry, 0));
+		let entry = Entry::test_record(&audio, geometry, parity, 0, FRAMES / 2);
 
 		// Mock up some damage.
 		let mut damaged = audio.clone();
@@ -1144,13 +1061,13 @@ mod tests {
 		flags[lane_frame(3)] = Quality::Erasure;
 
 		// Calculate corrections.
-		let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
+		let snapshot = Snapshot::new(
 			geometry,
 			&damaged,
 			&flags,
 			kill_switch(),
 		).unwrap();
-		let repair = snapshot.find(&entry, &parity, kill_switch()).unwrap();
+		let repair = snapshot.find(&entry, kill_switch()).unwrap();
 
 		// Applying them should restore the data.
 		for (at, delta) in repair.corrections().iter().copied() {
@@ -1167,14 +1084,8 @@ mod tests {
 		// Generate some audio and parity.
 		let geometry = Geometry::new(FRAMES).unwrap();
 		let audio = fixture(FRAMES);
-		let entry = Entry::test_record(&audio, geometry, 0, FRAMES / 2);
-		let parity = reference::<STRIDE, {LANES * 16}>(&audio, geometry, 0);
-
-		assert_eq!(parity.len(), LANES * 16);
-		assert_eq!(
-			SymbolCount::from_parity::<LANES, {LANES * 16}>(),
-			SymbolCount::Num16,
-		);
+		let parity = CtdbParityData::Npar16(reference::<{LANES * 16}>(&audio, geometry, 0));
+		let entry = Entry::test_record(&audio, geometry, parity, 0, FRAMES / 2);
 
 		let start = geometry.window(0).start;
 		for (errors, erasures, should_repair) in [
@@ -1191,7 +1102,7 @@ mod tests {
 				if i < erasures { flags[frame] = Quality::Erasure; }
 			}
 
-			let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
+			let snapshot = Snapshot::new(
 				geometry,
 				&damaged,
 				&flags,
@@ -1199,7 +1110,7 @@ mod tests {
 			).unwrap();
 
 			// Calculate corrections.
-			match snapshot.find(&entry, &parity, kill_switch()) {
+			match snapshot.find(&entry, kill_switch()) {
 				Ok(repair) => {
 					// We should have expected this.
 					assert!(
