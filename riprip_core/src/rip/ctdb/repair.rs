@@ -800,13 +800,11 @@ fn matches_tracks(
 #[cfg(test)]
 mod tests {
 	use crate::{
+		FRAMES_PER_SECOND,
 		KillSwitch,
-		SAMPLES_PER_SECTOR,
 		RepairError,
-		rip::ctdb::{
-			Entry,
-			pcm_frame,
-		},
+		SAMPLES_PER_SECTOR,
+		rip::ctdb::Entry,
 	};
 	use std::sync::{
 		Arc,
@@ -826,14 +824,25 @@ mod tests {
 	/// # Samples Per Sector.
 	const SECTOR: usize = SAMPLES_PER_SECTOR as usize;
 
-	/// # Samples to Bytes.
-	fn bytes(pcm: &[u16]) -> Vec<u8> {
-		pcm.as_chunks::<2>().0.iter().flat_map(|&frame| pcm_frame(frame)).collect()
-	}
+	/// # Stride.
+	const STRIDE: usize = super::super::STRIDE.get() as usize;
+
+	/// # Lanes.
+	const LANES: usize = STRIDE * 2;
+
+	/// # Max Align.
+	const MAX_ALIGN: isize = STRIDE.cast_signed() - 1;
+
+	/// # Parity Data Length at npar 16.
+	const MAX_PARITY_LEN: usize = LANES * 16;
+
+	/// # Two Seconds of Frames.
+	const FRAMES: usize = 2_usize * FRAMES_PER_SECOND as usize * SECTOR;
 
 	/// # Field Product.
 	///
-	/// Multiply in the polynomial basis, independently of the decoder's tables.
+	/// Multiply in the polynomial basis, independently of the decoder's
+	/// tables.
 	fn field_product(a: u16, b: u16) -> u16 {
 		let mut bits = u32::from(a);
 		let mut product = 0;
@@ -846,6 +855,8 @@ mod tests {
 	}
 
 	/// # Fixture.
+	///
+	/// Generate "audio" samples given the frame count.
 	fn fixture(frames: usize) -> Vec<u16> {
 		let mut rng = 0x6158_47f0_u32;
 		(0..frames * 2).map(|_| {
@@ -885,7 +896,7 @@ mod tests {
 				for (s, &word) in row.iter_mut().zip(&pcm[start..start + STRIDE * 2]) {
 					*s ^= field_product(word, weight);
 				}
-				root_assert(weight);
+				assert_ne!(weight, 0, "weight cannot be zero");
 				weight = field_product(weight, root);
 			}
 			root = field_product(root, 2);
@@ -893,201 +904,226 @@ mod tests {
 		out.try_into().unwrap()
 	}
 
-	/// # NonZero Root.
-	fn root_assert(root: u16) {
-		assert_ne!(root, 0, "syndrome weight must be invertible");
-	}
-
-	/// # Helper: Stride Constants.
-	macro_rules! stride {
-		( $stride:literal, $npar:literal ) => (
-			const STRIDE: usize = $stride;
-			const LANES: usize = STRIDE * 2;
-			const MAX_ALIGN: isize = STRIDE.cast_signed() - 1;
-			const MAX_PARITY_LEN: usize = LANES * 16;
-			const PARITY_LEN: usize = LANES * $npar;
-		);
-	}
-
 	#[test]
-	/// A whole-sector burst straddles a track boundary and one interleave wrap.
-	fn interleaved_sectors_and_pressing_offsets() {
-		stride!{ 1764, 8 }
+	/// # Test Repair.
+	///
+	/// Generate an audio sample and parity data, then mess it up a bit to
+	/// confirm resurrection works at various offsets.
+	fn t_repair() {
+		// Simulate two tracks.
+		const SPLIT: usize = FRAMES / 2;
 
-		let frames = 43 * SECTOR;
-		let geometry = Geometry::<STRIDE>::new(frames).expect("test geometry");
-		let original = fixture(frames);
+		// Generate some audio.
+		let geometry = Geometry::new(FRAMES).unwrap();
+		let audio = fixture(FRAMES);
+
+		// Test corrections with negative, positive, and no offsets.
 		for offset in [0, -173, 191] {
-			let split = frames / 2;
-			let entry = Entry::test_record(&original, geometry, offset, split);
-			let parity = reference::<STRIDE, PARITY_LEN>(&original, geometry, offset);
+			// Mock up an entry with two nearly-equal tracks.
+			let entry = Entry::test_record(&audio, geometry, offset, SPLIT);
 
-			assert_eq!(parity.len(), PARITY_LEN);
-			assert_eq!(
-				SymbolCount::from_parity::<LANES, PARITY_LEN>(),
-				SymbolCount::Num08,
-			);
+			// Generate parity with npar 8 and 16.
+			let parity8 = reference::<STRIDE, {LANES * 8}>(&audio, geometry, offset);
+			let parity16 = reference::<STRIDE, {LANES * 16}>(&audio, geometry, offset);
 
-			let mut damaged = original.clone();
-			let mut flags = vec![Quality::Likely; frames];
+			// Mock up some damage.
+			let mut damaged = audio.clone();
+			let mut flags = vec![Quality::Likely; FRAMES];
 			let wrap = geometry.window(offset).start + 6 * STRIDE;
 			for frame in wrap - SECTOR / 2..wrap + SECTOR / 2 {
 				damaged[2 * frame] ^= 0x430b;
 				damaged[2 * frame + 1] ^= 0x9593;
 				flags[frame] = Quality::Erasure;
 			}
-			for frame in split - 93..split + 61 {
+			for frame in SPLIT - 93..SPLIT + 61 {
 				damaged[2 * frame + 1] ^= 0xffff;
 				flags[frame] = Quality::Weak;
 			}
-			damaged[2 * (split + 127)] ^= 0x080d;
-			let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
+			damaged[2 * (SPLIT + 127)] ^= 0x080d;
+
+			// Make sure it's different.
+			assert_ne!(audio, damaged);
+
+			// Snapshot.
+			let Some(snapshot) = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
 				geometry,
 				&damaged,
 				&flags,
 				kill_switch(),
-			)
-				.expect("test snapshot");
-			let repair = snapshot.find(&entry, &parity, kill_switch())
-				.expect("verified reconstruction");
-			assert_eq!(repair.offset(), offset, "pressing offset");
+			) else {
+				panic!("Snapshot::new at offset {offset:+} failed");
+			};
+
+			// Calculate npar8 repairs first.
+			let Ok(repair) = snapshot.find(&entry, &parity8, kill_switch()) else {
+				panic!("Snapshot::find at offset {offset:+}, npar 8 failed");
+			};
+
+			// Repair offset should match.
+			assert_eq!(repair.offset(), offset);
+
+			// Apply corrections.
+			let mut fixed = damaged.clone();
 			for (word, delta) in repair.corrections().iter().copied() {
-				damaged[word] ^= delta;
+				fixed[word] ^= delta;
 			}
-			assert!(bytes(&damaged) == bytes(&original), "PCM is byte-for-byte identical");
+
+			// They should now match!
+			assert_eq!(audio, fixed);
+
+			// Repeat for npar16.
+			let Ok(repair) = snapshot.find(&entry, &parity16, kill_switch()) else {
+				panic!("Snapshot::find at offset {offset:+}, npar 16 failed");
+			};
+
+			// Repair offset should match.
+			assert_eq!(repair.offset(), offset);
+
+			// Apply corrections.
+			let mut fixed = damaged.clone();
+			for (word, delta) in repair.corrections().iter().copied() {
+				fixed[word] ^= delta;
+			}
+
+			// They should now match!
+			assert_eq!(audio, fixed);
 		}
 	}
 
 	#[test]
-	fn errors_erasures_and_mixed_capacity_boundaries() {
-		stride! { 9, 16 }
+	fn t_repair_checksum_quality_controls() {
+		// Simulate two tracks.
+		const SPLIT: usize = FRAMES / 2;
 
-		let geometry = Geometry::<STRIDE>::new(83 * 9 + 4).expect("test geometry");
-		let frames = 83 * 9 + 4;
-		let original = fixture(frames);
-		let entry = Entry::test_record(&original, geometry, 0, 344);
-		let parity = reference::<STRIDE, PARITY_LEN>(&original, geometry, 0);
+		// Generate some audio and parity.
+		let geometry = Geometry::new(FRAMES).unwrap();
+		let audio = fixture(FRAMES);
 
-		assert_eq!(parity.len(), PARITY_LEN);
+		let parity = reference::<STRIDE, {LANES * 8}>(&audio, geometry, 0);
+		assert_eq!(parity.len(), LANES * 8);
 		assert_eq!(
-			SymbolCount::from_parity::<LANES, PARITY_LEN>(),
-			SymbolCount::Num16,
-		);
-
-		let start = geometry.window(0).start;
-
-		for (errors, erasures, should_repair) in [
-			(1, 0, true), (8, 0, true), (0, 16, true), (4, 8, true),
-			(7, 2, true), (2, 12, true), (9, 0, false), (0, 17, false), (5, 7, false),
-		] {
-			let mut damaged = original.clone();
-			let mut flags = vec![Quality::Likely; frames];
-			for i in 0..(errors + erasures) {
-				let frame = start + (i * 3 + 1) * STRIDE + 2;
-				damaged[frame * 2] ^= 0xb351;
-				if i < erasures { flags[frame] = Quality::Erasure; }
-			}
-			let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
-				geometry,
-				&damaged,
-				&flags,
-				kill_switch(),
-			).expect("test snapshot");
-			let repair = snapshot.find(&entry, &parity, kill_switch());
-			assert_eq!(
-				repair.is_ok(),
-				should_repair,
-				"{errors} errors and {erasures} erasures",
-			);
-			if let Ok(repair) = repair {
-				for (word, delta) in repair.corrections().iter().copied() {
-					damaged[word] ^= delta;
-				}
-				assert!(
-					bytes(&damaged) == bytes(&original),
-					"PCM is byte-for-byte identical",
-				);
-			}
-		}
-	}
-
-	#[test]
-	fn checksum_and_protected_samples_gate_acceptance() {
-		stride! { 26, 8 }
-
-		let frames = 503;
-		let geometry = Geometry::<STRIDE>::new(frames).expect("test geometry");
-		let original = fixture(frames);
-		let parity = reference::<STRIDE, PARITY_LEN>(&original, geometry, 0);
-
-		assert_eq!(parity.len(), PARITY_LEN);
-		assert_eq!(
-			SymbolCount::from_parity::<LANES, PARITY_LEN>(),
+			SymbolCount::from_parity::<LANES, {LANES * 8}>(),
 			SymbolCount::Num08,
 		);
 
-		let mut damaged = original.clone();
-		damaged[105] ^= 1;
-		damaged[1] ^= 0x2a; // Outside the protected part of the audio image.
-		let mut flags = vec![Quality::Likely; frames];
+		// Mock up some damage.
+		let mut damaged = audio.clone();
+		let wrap = geometry.window(0).start + 6 * STRIDE;
+		let covered = wrap - SECTOR / 2;
+		damaged[2 * covered]     ^= 1; // Covered.
+		damaged[1] ^= 0x2a; // Uncovered.
+
+		let mut flags = vec![Quality::Likely; FRAMES];
 		flags[0] = Quality::Erasure;
-		flags[52] = Quality::Trusted;
-		let mut entry = Entry::test_record(&original, geometry, 0, 251);
+		flags[covered] = Quality::Trusted;
+
+		let mut entry = Entry::test_record(&audio, geometry, 0, SPLIT);
 		let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
 			geometry,
 			&damaged,
 			&flags,
 			kill_switch(),
-		)
-			.expect("test snapshot");
-		assert!(
-			snapshot.find(&entry, &parity, kill_switch()).is_err(),
-			"preserve verified PCM",
+		).unwrap();
+
+		// The "trusted" quality flag should prevent a match.
+		assert_eq!(
+			snapshot.find(&entry, &parity, kill_switch()),
+			Err(RepairError::Codeword),
 		);
-		flags[52] = Quality::Erasure;
+
+		// Change it to "erasure", though, and it should work.
+		flags[covered] = Quality::Erasure;
 		let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
 			geometry,
 			&damaged,
 			&flags,
 			kill_switch(),
-		)
-			.expect("test snapshot");
+		).unwrap();
+		let Ok(repair) = snapshot.find(&entry, &parity, kill_switch()) else {
+			panic!("Snapshot::find with erasure failed");
+		};
+		assert_eq!(repair.offset(), 0);
+
+		// Corrections should only help the covered failure, though.
+		assert_eq!(repair.corrections(), &[(covered * 2, 1)]);
+
+		// Messing with the disc checksum should cause a new error.
+		let before = entry.disc_checksum();
 		entry.disc_checksum ^= 1;
 		assert_eq!(
-			snapshot.find(&entry, &parity, kill_switch()).err(),
-			Some(RepairError::Checksum),
-			"reject a wrong disc CRC",
+			snapshot.find(&entry, &parity, kill_switch()),
+			Err(RepairError::Checksum),
 		);
-		entry.disc_checksum ^= 1;
+
+		// Change it back.
+		entry.disc_checksum = before;
+		assert_eq!(repair.corrections(), &[(covered * 2, 1)]);
+
+		// Same with the track.
 		entry.checks[0].1 ^= 1;
 		assert_eq!(
-			snapshot.find(&entry, &parity, kill_switch()).err(),
-			Some(RepairError::Checksum),
-			"reject a wrong track CRC",
+			snapshot.find(&entry, &parity, kill_switch()),
+			Err(RepairError::Checksum),
 		);
-		entry.checks[0].1 ^= 1;
-		let repair = snapshot.find(&entry, &parity, kill_switch()).expect("correct CRCs");
-		assert_eq!(repair.corrections(), [(105, 1)], "do not change unprotected PCM");
 	}
 
 	#[test]
-	fn false_erasure_hints_do_not_block_a_verified_error_only_repair() {
-		stride! { 31, 4 }
+	fn t_repair_ambiguous() {
+		// Pair length.
+		const PAIRS: usize = FRAMES / 2;
 
-		let frames = 609;
-		let geometry = Geometry::<STRIDE>::new(frames).unwrap();
-		let original = fixture(frames);
-		let entry = Entry::test_record(&original, geometry, 0, 300);
-		let parity = reference::<STRIDE, PARITY_LEN>(&original, geometry, 0);
+		// Simulate two tracks.
+		const SPLIT: usize = PAIRS / 2;
 
-		assert_eq!(parity.len(), PARITY_LEN);
+		// Generate some audio and parity.
+		let geometry = Geometry::new(PAIRS).unwrap();
+		let mut audio = vec![0; FRAMES];
+		audio[PAIRS + 2] = 0x7e55;
+		audio[PAIRS + 3] = 0x7e55;
+
+		let parity = reference::<STRIDE, {LANES * 16}>(&audio, geometry, 0);
+		assert_eq!(parity.len(), LANES * 16);
 		assert_eq!(
-			SymbolCount::from_parity::<LANES, PARITY_LEN>(),
-			SymbolCount::Num04,
+			SymbolCount::from_parity::<LANES, {LANES * 16}>(),
+			SymbolCount::Num16,
 		);
 
-		let mut damaged = original.clone();
-		let mut flags = vec![Quality::Likely; frames];
+		// Mock up some damage.
+		let quality = vec![Quality::Likely; PAIRS];
+
+		// Mock up an entry and calculate repair.
+		let entry = Entry::test_record(&audio, geometry, 0, SPLIT);
+		let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
+			geometry,
+			&[0; FRAMES],
+			&quality,
+			kill_switch(),
+		).unwrap();
+
+		// Should be too ambiguous.
+		assert_eq!(
+			snapshot.find(&entry, &parity, kill_switch()),
+			Err(RepairError::Ambiguous),
+		);
+	}
+
+	#[test]
+	fn t_repair_with_faulty_erasure_hints() {
+		// Generate some audio and parity.
+		let geometry = Geometry::new(FRAMES).unwrap();
+		let audio = fixture(FRAMES);
+		let entry = Entry::test_record(&audio, geometry, 0, FRAMES / 2);
+		let parity = reference::<STRIDE, { LANES * 8 }>(&audio, geometry, 0);
+
+		assert_eq!(parity.len(), LANES * 8);
+		assert_eq!(
+			SymbolCount::from_parity::<LANES, { LANES * 8 }>(),
+			SymbolCount::Num08,
+		);
+
+		// Mock up some damage.
+		let mut damaged = audio.clone();
+		let mut flags = vec![Quality::Likely; FRAMES];
 
 		// A multiple of the generator has zero syndrome. Splitting its five
 		// consecutive nonzero coefficients between genuine errors and another
@@ -1100,58 +1136,88 @@ mod tests {
 			}
 			root = field_product(root, 2);
 		}
+
 		let lane_frame = |row: usize| geometry.window(0).start + (3 + row) * STRIDE + 9;
 		damaged[lane_frame(0) * 2] ^= generator[0];
 		damaged[lane_frame(1) * 2] ^= generator[1];
 		flags[lane_frame(2)] = Quality::Erasure;
 		flags[lane_frame(3)] = Quality::Erasure;
+
+		// Calculate corrections.
 		let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
 			geometry,
 			&damaged,
 			&flags,
 			kill_switch(),
 		).unwrap();
-		let repair = snapshot.find(&entry, &parity, kill_switch())
-			.expect("CRC selects the actual repair");
+		let repair = snapshot.find(&entry, &parity, kill_switch()).unwrap();
+
+		// Applying them should restore the data.
 		for (at, delta) in repair.corrections().iter().copied() {
 			damaged[at] ^= delta;
 		}
-		assert_eq!(
-			bytes(&damaged),
-			bytes(&original),
-			"the right byte values survive misleading C2",
-		);
+		assert_eq!(damaged, audio);
 	}
 
 	#[test]
-	fn rejects_crc_valid_patches_at_ambiguous_offsets() {
-		stride! { 10, 4 }
+	fn t_repair_capacity() {
+		// This test requires a longer sample than the others.
+		const FRAMES: usize = 10_usize * FRAMES_PER_SECOND as usize * SECTOR;
 
-		let geometry = Geometry::<STRIDE>::new(260).unwrap();
-		let mut original = vec![0; 520];
-		original[211] = 0x7e55;
-		let damaged = vec![0; 520];
-		let quality = vec![Quality::Likely; 260];
-		let entry = Entry::test_record(&original, geometry, 0, 130);
-		let parity = reference::<STRIDE, PARITY_LEN>(&original, geometry, 0);
+		// Generate some audio and parity.
+		let geometry = Geometry::new(FRAMES).unwrap();
+		let audio = fixture(FRAMES);
+		let entry = Entry::test_record(&audio, geometry, 0, FRAMES / 2);
+		let parity = reference::<STRIDE, {LANES * 16}>(&audio, geometry, 0);
 
-		assert_eq!(parity.len(), PARITY_LEN);
+		assert_eq!(parity.len(), LANES * 16);
 		assert_eq!(
-			SymbolCount::from_parity::<LANES, PARITY_LEN>(),
-			SymbolCount::Num04,
+			SymbolCount::from_parity::<LANES, {LANES * 16}>(),
+			SymbolCount::Num16,
 		);
 
-		let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
-			geometry,
-			&damaged,
-			&quality,
-			kill_switch(),
-		)
-			.expect("test snapshot");
-		assert_eq!(
-			snapshot.find(&entry, &parity, kill_switch()).err(),
-			Some(RepairError::Ambiguous),
-			"the same pulse can be synthesized at different positions",
-		);
+		let start = geometry.window(0).start;
+		for (errors, erasures, should_repair) in [
+			(1, 0, true),  (8,  0, true),  (0, 16, true),
+			(4, 8, true),  (7,  2, true),  (2, 12, true),
+			(9, 0, false), (0, 17, false), (5,  7, false),
+		] {
+			// Mock up some damage accordingly.
+			let mut damaged = audio.clone();
+			let mut flags = vec![Quality::Likely; FRAMES];
+			for i in 0..(errors + erasures) {
+				let frame = start + (i * 3 + 1) * STRIDE + 2;
+				damaged[frame * 2] ^= 0xb351;
+				if i < erasures { flags[frame] = Quality::Erasure; }
+			}
+
+			let snapshot = Snapshot::<'_, STRIDE, LANES, MAX_ALIGN, MAX_PARITY_LEN>::new(
+				geometry,
+				&damaged,
+				&flags,
+				kill_switch(),
+			).unwrap();
+
+			// Calculate corrections.
+			match snapshot.find(&entry, &parity, kill_switch()) {
+				Ok(repair) => {
+					// We should have expected this.
+					assert!(
+						should_repair,
+						"Unexpected repair with {errors} errors and {erasures} erasures.",
+					);
+
+					// Apply the corrections to confirm they did the trick.
+					for (word, delta) in repair.corrections().iter().copied() {
+						damaged[word] ^= delta;
+					}
+					assert_eq!(damaged, audio);
+				},
+				Err(_) => assert!(
+					! should_repair,
+					"Expected repair with {errors} errors and {erasures} erasures.",
+				),
+			}
+		}
 	}
 }

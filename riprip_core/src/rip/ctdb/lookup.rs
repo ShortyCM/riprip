@@ -47,7 +47,7 @@ pub(super) struct Entry {
 	reference: CtdbParitySettings,
 
 	/// # Parity Data.
-	parity_data: CtdbParityData,
+	pub(super) parity_data: CtdbParityData,
 }
 
 impl Entry {
