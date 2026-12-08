@@ -445,18 +445,21 @@ impl RipState {
 		// Now let's figure out where to slice from. Convert the start to
 		// samples, subtract the offset (which may be negative), then subtract
 		// the first sample in the full range to get the relative slice index.
-		let idx_start = usize::try_from(
+		let Ok(idx_start) = usize::try_from(
 			lsn_start * i32::from(SAMPLES_PER_SECTOR)
 				- i32::from(offset.samples())
 				- self.rip_rng.start
-		)
-			.map_err(|_| RipRipError::Bug("Invalid OffsetRipIter starting index."))?;
+		) else {
+			std::hint::cold_path();
+			return Err(RipRipError::Bug("Invalid OffsetRipIter starting index."));
+		};
 
 		// The end is easier; just convert the lsn range to samples and add it
 		// to our start.
 		let idx_end = idx_start + (lsn_start..lsn_end).len()
 			* usize::from(SAMPLES_PER_SECTOR);
 		if self.data.len() < idx_end {
+			std::hint::cold_path();
 			return Err(RipRipError::Bug("Invalid OffsetRipIter ending index."));
 		}
 

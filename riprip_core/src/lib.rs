@@ -105,8 +105,8 @@ use cache::{
 	track_path,
 };
 use chk::{
-	chk_accuraterip,
-	chk_ctdb,
+	AccurateRipVerification,
+	CtdbVerification,
 };
 use drivers::{
 	CddaDriver,
@@ -119,11 +119,11 @@ use rip::{
 	manifest::RipManifest,
 	RepairError,
 	Ripper,
+	result::{
+		SavedRip,
+		SavedRips,
+	},
 	sample::RipSample,
-};
-use std::{
-	collections::BTreeMap,
-	path::PathBuf,
 };
 use subq::SubQ;
 use track::TrackRange;
@@ -145,9 +145,6 @@ use count;
 
 /// # 16-bit Stereo Sample (raw PCM bytes, little endian).
 type Sample = [u8; 4];
-
-/// # Ripper::Finish Return Type.
-type SavedRips = BTreeMap<u8, (PathBuf, Option<(u8, u8)>, Option<u16>)>;
 
 
 

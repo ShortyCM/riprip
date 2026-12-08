@@ -10,6 +10,7 @@ pub(super) mod opts;
 pub(super) mod manifest;
 mod riplog;
 mod quality;
+pub(super) mod result;
 pub(super) mod sample;
 
 
@@ -19,9 +20,9 @@ use cdtoc::{
 	TrackNumSet,
 };
 use crate::{
+	AccurateRipVerification,
 	CddaDriver,
-	chk_accuraterip,
-	chk_ctdb,
+	CtdbVerification,
 	Disc,
 	KillSwitch,
 	macros::log,
@@ -29,6 +30,7 @@ use crate::{
 	RipOptions,
 	RipRipError,
 	RipState,
+	SavedRip,
 	SavedRips,
 	SECTOR_OVERREAD,
 	TrackRange,
@@ -42,7 +44,6 @@ use dactyl::{
 	NiceElapsed,
 	NiceU32,
 	NiceU64,
-	NiceU8,
 	traits::NiceInflection,
 };
 use fyi_msg::{
@@ -59,7 +60,6 @@ use iter::OffsetRipIter;
 use riplog::RipLog;
 use quality::TrackQuality;
 use std::{
-	borrow::Cow,
 	collections::BTreeMap,
 	fmt,
 	num::NonZeroU32,
@@ -506,7 +506,6 @@ impl Ripper<'_> {
 		else { None }
 	}
 
-	#[expect(clippy::option_if_let_else, reason = "Too messy.")]
 	#[expect(clippy::type_complexity, reason = "It is only used internally.")]
 	/// # Summarize Per-Track Status.
 	///
@@ -514,20 +513,25 @@ impl Ripper<'_> {
 	pub(crate) fn summarize_status(&self) {
 		use std::io::Write;
 
+		// Green if verified, yellow otherwise.
+		macro_rules! color {
+			( $v:ident ) => ( if $v { csi!(light_green) } else { csi!(light_yellow) } );
+		}
+
 		let writer = std::io::stderr();
 		let mut handle = writer.lock();
 
 		let conf = self.opts.confidence();
 		let zero = NiceU32::from(0_u32);
 
-		//             Idx Bad      Maybe    Likely,  AR                CTDB.
-		let rows: Vec<(u8, NiceU32, NiceU32, NiceU32, Option<(u8, u8)>, Option<u16>)> =
+		//             Idx Bad      Maybe    Likely,  AR                               CTDB.
+		let rows: Vec<(u8, NiceU32, NiceU32, NiceU32, Option<&AccurateRipVerification>, Option<&CtdbVerification>)> =
 			self.tracks.values()
 			.map(|t| {
 				let idx = t.track.number();
 				let (_, q) = t.quality;
-				let ar = t.ar.filter(|&(v1, v2)| conf <= v1 || conf <= v2);
-				let ctdb = t.ctdb.filter(|&v1| u16::from(conf) <= v1);
+				let ar = t.ar.as_ref();
+				let ctdb = t.ctdb.as_ref();
 				let likely = NiceU32::from(q.confirmed() + q.likely());
 				let maybe = NiceU32::from(q.maybe());
 				let bad =
@@ -539,15 +543,10 @@ impl Ripper<'_> {
 			.collect();
 
 		// Find the max widths so we can align pretty.
-		let mut any_ar = false;
-		let mut any_ctdb = false;
-		let mut wbad: usize = 3;
-		let mut wmaybe: usize = 5;
-		let mut wlikely: usize = 6;
-		for (_, bad, maybe, likely, ar, ctdb) in &rows {
-			any_ar = any_ar || ar.is_some();
-			any_ctdb = any_ctdb || ctdb.is_some();
-
+		let mut wbad: usize = "BAD".len();
+		let mut wmaybe: usize = "MAYBE".len();
+		let mut wlikely: usize = "LIKELY".len();
+		for (_, bad, maybe, likely, _, _) in &rows {
 			wbad = usize::max(wbad, bad.len());
 			wmaybe = usize::max(wmaybe, maybe.len());
 			wlikely = usize::max(wlikely, likely.len());
@@ -559,7 +558,7 @@ impl Ripper<'_> {
 			if bad == zero && maybe == zero && likely == zero {
 				writeln!(
 					&mut handle,
-					concat!("{:02}  ", dim!("{:>wbad$}  {:>wmaybe$}  {:>wlikely$}")),
+					concat!("{:02}  ", dim!("{:>wbad$}  {:>wmaybe$}  {:>wlikely$}           --        --")),
 					idx,
 					"--",
 					"--",
@@ -571,49 +570,57 @@ impl Ripper<'_> {
 			}
 			// Status!
 			else {
+				let verified = conf <= max_confidence(ar, ctdb);
 				writeln!(
 					&mut handle,
 					concat!(
-						"{:02}  ",
-						csi!(light_red), "{:>wbad$}  ",
-						csi!(dark_orange), "{:>wmaybe$}  ",
-						"{}{:>wlikely$}",
-						csi!(), "{}{}",
+						"{idx:02}  ",
+						csi!(light_red), "{bad:>wbad$}  ",
+						csi!(dark_orange), "{maybe:>wmaybe$}  ",
+						"{color}{likely:>wlikely$}",
+						csi!(), "        {ar}       {ctdb}",
 					),
-					idx,
-					bad.as_str(),
-					maybe.as_str(),
-					if ar.is_some() || ctdb.is_some() { csi!(light_green) } else { csi!(light_yellow) },
-					likely.as_str(),
-					if let Some((v1, v2)) = ar {
-						let nice_v1 = NiceU8::from(v1.min(99));
-						let nice_v2 = NiceU8::from(v2.min(99));
-						Cow::Owned(format!(
-							concat!(
-								csi!(bold, light_green), "        {}",
-								csi!(reset, dim), "/",
-								ansi!((reset, bold, light_green) "{}"),
-							),
-							if v1 == 0 { "--" } else { nice_v1.as_str2() },
-							if v2 == 0 { "--" } else { nice_v2.as_str2() },
-						))
-					}
-					else if any_ar { Cow::Borrowed("             ") }
-					else { Cow::Borrowed("") },
-					if let Some(v1) = ctdb {
-						Cow::Owned(format!(
-							ansi!((bold, light_green) "       {:03}"),
-							v1.min(999),
-						))
-					}
-					else if any_ctdb { Cow::Borrowed("          ") }
-					else { Cow::Borrowed("") },
+					idx=idx,
+					bad=bad.as_str(),
+					maybe=maybe.as_str(),
+					color=color!(verified),
+					likely=likely.as_str(),
+					ar=fmt::from_fn(|f| {
+						if let Some(ar) = ar && ar.confidence().is_some() {
+							write!(
+								f,
+								concat!("{color}{ar}", csi!()),
+								color=color!(verified),
+								ar=ar,
+							)
+						}
+						else { f.write_str(ansi!((light_red) "    x")) }
+					}),
+					ctdb=fmt::from_fn(|f| {
+						if let Some(ctdb) = ctdb && ctdb.confidence().is_some() {
+							write!(
+								f,
+								concat!("{color}{ctdb}", csi!()),
+								color=color!(verified),
+								ctdb=ctdb,
+							)
+						}
+						else { f.write_str(ansi!((light_red) "  x")) }
+					}),
 					wbad=wbad,
 					wmaybe=wmaybe,
 					wlikely=wlikely,
 				).unwrap();
 			}
 		}
+
+		// Headers.
+		writeln!(
+			&mut handle,
+			"    {:>w$}  AccurateRip  CUETools",
+			" ",
+			w=wbad + 2 + wmaybe + 2 + wlikely,
+		).unwrap();
 
 		// One more line for good measure.
 		writeln!(&mut handle).unwrap();
@@ -626,22 +633,22 @@ impl Ripper<'_> {
 	/// with their confirmation details. Specifically, this returns the file
 	/// path and AccurateRip/CTDB match counts, indexed by track number.
 	pub(crate) fn finish(self) -> Option<SavedRips> {
-		let conf = self.opts.confidence();
-		let out: SavedRips = self.tracks.into_iter()
-			.filter_map(|(k, v)| {
-				let dst = v.dst?;
-				let ar =
-					if k == 0 && v.quality.1.is_likely() { Some((u8::MAX, u8::MAX))}
-					else { v.ar.filter(|&(v1, v2)| conf <= v1 || conf <= v2) };
-				let ctdb =
-					if k == 0 && v.quality.1.is_likely() { Some(u16::MAX) }
-					else { v.ctdb.filter(|&v1| u16::from(conf) <= v1) };
-				Some((k, (dst, ar, ctdb)))
-			})
-			.collect();
-
-		if out.is_empty() { None }
-		else { Some(out) }
+		SavedRips::new(
+			self.disc.toc().clone(),
+			self.tracks.into_values()
+				.filter_map(|v| {
+					let dst = v.dst?;
+					Some((v.track.number(), SavedRip::new(
+						dst,
+						v.track,
+						v.ar,
+						v.ctdb,
+						v.quality.1,
+						&self.opts,
+					)))
+				})
+				.collect(),
+		)
 	}
 }
 
@@ -667,10 +674,10 @@ struct RipEntry {
 	quality: (TrackQuality, TrackQuality),
 
 	/// # AccurateRip Confidence.
-	ar: Option<(u8, u8)>,
+	ar: Option<AccurateRipVerification>,
 
 	/// # CTDB Confidence.
-	ctdb: Option<u16>,
+	ctdb: Option<CtdbVerification>,
 
 	/// # Repairs.
 	repairs: usize,
@@ -872,6 +879,30 @@ impl RipEntry {
 		self.dst.is_some() && self.quality.1.is_confirmed()
 	}
 
+	/// # Update Coverage.
+	///
+	/// Set the AccurateRip and CTDB matches, and if they meet the specified
+	/// confidence, update coverage and quality to match. Returns `true` if
+	/// the confidence was met.
+	fn update_coverage(
+		&mut self,
+		opts: &RipOptions,
+		ar: Option<AccurateRipVerification>,
+		ctdb: Option<CtdbVerification>,
+	) -> bool {
+		// Does not apply to HTOA tracks.
+		if self.track.is_htoa() { return false; }
+
+		self.ar = ar;
+		self.ctdb = ctdb;
+		if opts.confidence() <= max_confidence(self.ar.as_ref(), self.ctdb.as_ref()) {
+			self.quality.1 = TrackQuality::new_confirmed(self.quality.1.total());
+			return true;
+		}
+
+		false
+	}
+
 	/// # Verify Entry.
 	///
 	/// Unless this is the HTOA track, this will try to match the rip against
@@ -888,17 +919,8 @@ impl RipEntry {
 		if self.track.is_htoa() { return false; }
 
 		// Check AccurateRip and CTDB in separate threads.
-		(self.ar, self.ctdb) = verify_track(self.track, state, false);
-
-		// If we're confirmed and the state isn't, update the state and our
-		// quality snapshot.
-		let verified = opts.confidence() <= max_confidence(self.ar, self.ctdb);
-		if verified && ! self.quality.1.is_confirmed() {
-			self.quality.1 = TrackQuality::new_confirmed(self.quality.1.total());
-		}
-
-		// Return the answer.
-		verified
+		let (ar, ctdb) = verify_track(self.track, state, false);
+		self.update_coverage(opts, ar, ctdb)
 	}
 
 	/// # Pre-Verify Entry.
@@ -917,15 +939,17 @@ impl RipEntry {
 	-> Result<bool, RipRipError> {
 		if ! state.is_new() {
 			log!(@debug "Checking rip state for track {}.", self.track.number());
-			(self.ar, self.ctdb) = verify_track(self.track, state, false);
-			if opts.confidence() <= max_confidence(self.ar, self.ctdb) {
-				let tmp = TrackQuality::new_confirmed(self.quality.1.total());
-				self.quality = (tmp, tmp);
+			let (ar, ctdb) = verify_track(self.track, state, false);
+
+			// If verified, update the initial state accordingly.
+			if self.update_coverage(opts, ar, ctdb) {
+				self.quality.0 = self.quality.1;
 				self.dst.replace(state.save_track()?);
 				self.repairs = state.repaired_samples();
 				return Ok(true);
 			}
 
+			// Otherwise just calculate the qualities fresh.
 			let tmp = state.track_quality(opts);
 			self.quality = (tmp, tmp);
 		}
@@ -956,10 +980,8 @@ impl RipEntry {
 			repairs.len().nice_inflect("repaired sample", "repaired samples")
 		);
 
-		(self.ar, self.ctdb) = verify_track(self.track, &state, false);
-		let ar = self.ar;
-		let ctdb = self.ctdb;
-		if opts.confidence() <= max_confidence(self.ar, self.ctdb) {
+		let (ar, ctdb) = verify_track(self.track, &state, false);
+		if opts.confidence() <= max_confidence(ar.as_ref(), ctdb.as_ref()) {
 			log!(
 				@trace [ar, ctdb, opts.confidence()]
 				"Verified repairs for track {}.{}",
@@ -976,8 +998,8 @@ impl RipEntry {
 				}),
 			);
 
-			let tmp = TrackQuality::new_confirmed(self.quality.1.total());
-			self.quality = (tmp, tmp);
+			// Sync the changes, export the wave, and replace the state.
+			self.update_coverage(opts, ar, ctdb);
 			self.dst.replace(state.save_track().ok()?);
 			self.repairs = repairs.len();
 			let _res = state.save_repair_state();
@@ -985,7 +1007,7 @@ impl RipEntry {
 			Some(true)
 		}
 		else {
-			if self.ar.is_none() && self.ctdb.is_none() {
+			if ar.is_none() && ctdb.is_none() {
 				log!(
 					@trace
 					"Unable to verify repaired track {}.",
@@ -1141,22 +1163,31 @@ fn happy_track_msg(entry: &RipEntry) -> Msg {
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "False positive.")]
-#[expect(clippy::useless_let_if_seq, reason = "I don't think so…")]
 /// # Max Confidence.
 ///
 /// Return the largest confidence value.
-const fn max_confidence(ar: Option<(u8, u8)>, ctdb: Option<u16>) -> u8 {
+const fn max_confidence(
+	ar: Option<&AccurateRipVerification>,
+	ctdb: Option<&CtdbVerification>,
+) -> u8 {
 	let mut max = 0;
 
-	if let Some(v1) = ctdb {
+	if
+		let Some(ctdb) = ctdb &&
+		let Some(conf) = ctdb.confidence() &&
+		(max as u16) < conf.get()
+	{
 		// AccurateRip tops out at 99, so we can leave early.
-		if 99 <= v1 { return 99; }
-		max = v1 as u8;
+		if 99 <= conf.get() { return 99; }
+		max = conf.get() as u8;
 	}
 
-	if let Some((v1, v2)) = ar {
-		if max < v1 { max = v1; }
-		if max < v2 { max = v2; }
+	if
+		let Some(ar) = ar &&
+		let Some(conf) = ar.confidence() &&
+		max < conf.get()
+	{
+		max = conf.get();
 	}
 
 	max
@@ -1200,23 +1231,23 @@ const fn track_idx_to_bits(idx: u8) -> u128 {
 /// Check the track rip against both the AccurateRip and CUETools databases.
 /// To improve performance, this performs each check in a separate thread.
 fn verify_track(track: Track, state: &RipState, quiet: bool)
--> (Option<(u8, u8)>, Option<u16>) {
+-> (Option<AccurateRipVerification>, Option<CtdbVerification>) {
 	std::thread::scope(|s| {
-		let ar = s.spawn(|| chk_accuraterip(
+		let ar = s.spawn(|| AccurateRipVerification::verify(
 			state.toc(),
 			track,
 			state.track_slice(),
 			quiet,
 		));
-		let ctdb = s.spawn(|| chk_ctdb(
+		let ctdb = s.spawn(|| CtdbVerification::verify(
 			state.toc(),
 			track,
 			state.rip_slice(),
 			quiet,
 		));
 		(
-			ar.join().ok().flatten().map(|(v1, v2)| (v1.min(99), v2.min(99))),
-			ctdb.join().ok().flatten().map(|v1| v1.min(999)),
+			ar.join().ok().flatten(),
+			ctdb.join().ok().flatten(),
 		)
 	})
 }

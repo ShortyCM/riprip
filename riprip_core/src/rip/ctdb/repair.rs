@@ -741,8 +741,8 @@ mod tests {
 		FRAMES_PER_SECOND,
 		KillSwitch,
 		RepairError,
-		SAMPLES_PER_SECTOR,
 		rip::ctdb::Entry,
+		SAMPLES_PER_SECTOR,
 	};
 	use std::sync::{
 		Arc,

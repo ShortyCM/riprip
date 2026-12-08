@@ -367,10 +367,11 @@ impl Audio {
 		let trim_end = usize::from(STRIDE.get()) + frames % usize::from(STRIDE.get());
 		let min_conf = opts.confidence();
 
-		for (idx, track) in toc.audio_tracks().enumerate() {
+		for track in toc.audio_tracks() {
 			if killed.killed() { return None; }
 
 			let len = track.duration().samples() as usize;
+			let position = track.position();
 			let start = quality.len();
 			boundaries.push(start);
 
@@ -389,20 +390,20 @@ impl Audio {
 			}
 
 			let (ar, ctdb) = verify_track(track, &state, true);
-			let trusted_ar = ar.is_some_and(|(a, b)| a.max(b) >= min_conf);
-			let trusted_ctdb = ctdb.is_some_and(|confidence| confidence >= u16::from(min_conf));
+			let trusted_ar = ar.is_some_and(|v| v.confidence().is_some_and(|v| v.get() >= min_conf));
+			let trusted_ctdb = ctdb.is_some_and(|v| v.confidence().is_some_and(|v| v.get() >= u16::from(min_conf)));
 			for (at, sample) in samples.iter().enumerate() {
 				pcm.extend_from_slice(sample.as_pair().as_slice());
 
 				let ar_margin = 5 * usize::from(SAMPLES_PER_SECTOR) + 1;
 				let in_ar =
-					(idx != 0 || at >= ar_margin) &&
-					(idx + 1 != toc.audio_len() || at + ar_margin < len);
+					(! position.is_first() || at >= ar_margin) &&
+					(! position.is_last() || at + ar_margin < len);
 				let ctdb_left =
-					if idx == 0 { usize::from(STRIDE.get()) * 2 }
+					if position.is_first() { usize::from(STRIDE.get()) * 2 }
 					else { usize::from(STRIDE.get()) };
 				let ctdb_right =
-					if idx + 1 == toc.audio_len() { trim_end + usize::from(STRIDE.get()) }
+					if position.is_last() { trim_end + usize::from(STRIDE.get()) }
 					else { usize::from(STRIDE.get()) };
 				let in_ctdb = at >= ctdb_left && at + ctdb_right < len;
 				quality.push(
