@@ -22,8 +22,8 @@ use cdtoc::{
 	Track,
 };
 use dactyl::{
+	NiceU8,
 	NiceU16,
-	traits::NiceInflection,
 };
 use std::{
 	cmp::Ordering,
@@ -182,15 +182,10 @@ impl AccurateRipVerification {
 		if ! quiet {
 			log!(
 				@debug
-				"AccurateRip v1 checksum {:?} (track {}).",
+				"Finished AccurateRip verification for track {}.\n  V1 {:?}\n  V2 {:?}",
+				track.number(),
 				out.v1(),
-				track.number(),
-			);
-			log!(
-				@debug
-				"AccurateRip v2 checksum {:?} (track {}).",
 				out.v2(),
-				track.number(),
 			);
 		}
 
@@ -353,13 +348,7 @@ impl CtdbVerification {
 			checksums.remove(&crc).map_or(0, NonZeroU16::get),
 		);
 
-		if zero.confidence() != 0 {
-			if ! quiet {
-				log!(@debug "CUETools checksum {zero:?} (track {}).", track.number());
-			}
-			out.push(zero);
-		}
-
+		if zero.confidence() != 0 { out.push(zero); }
 
 		// Using two threads — one for each direction — strikes a good balance
 		// between performance and complexity. We do have to rewrap our
@@ -368,18 +357,18 @@ impl CtdbVerification {
 			let checksums = Arc::new(Mutex::new(checksums));
 			std::thread::scope(|s| {
 				let a = s.spawn(|| chk_ctdb_neg(
-					track,
 					(ignore_first, ignore_last),
-					(start.as_slice(), &middle, end.as_slice()),
+					start.as_slice(),
+					&middle,
+					end.as_slice(),
 					&checksums,
-					quiet,
 				));
 				let b = s.spawn(|| chk_ctdb_pos(
-					track,
 					(ignore_first, ignore_last),
-					(start.as_slice(), &middle, end.as_slice()),
+					start.as_slice(),
+					&middle,
+					end.as_slice(),
 					&checksums,
-					quiet,
 				));
 
 				if let Ok(mut a) = a.join() { out.append(&mut a); }
@@ -390,7 +379,11 @@ impl CtdbVerification {
 		// If we found no matches, log the zero-offset result.
 		if out.is_empty() {
 			if ! quiet {
-				log!(@debug "CUETools checksum {zero:?} (track {}).", track.number());
+				log!(
+					@debug
+					"Finished CUETools verification for track {}.\n  {zero:?}",
+					track.number(),
+				);
 			}
 		}
 		else {
@@ -399,6 +392,16 @@ impl CtdbVerification {
 				Ordering::Equal => b.confidence().cmp(&a.confidence()),
 				cmp => cmp,
 			});
+
+			// Log the results.
+			if ! quiet {
+				log!(
+					@debug
+					"Finished CUETools verification for track {}.\n  {:?}",
+					track.number(),
+					oxford_join::join!(@Debug "\n  ", out.iter()),
+				);
+			}
 		}
 
 		Some(Self { set: out })
@@ -427,17 +430,17 @@ pub(crate) struct RipChecksum<T> {
 ///
 /// AccurateRip uses 2-digit `u8`, CTDB uses 3-digit `u16`.
 macro_rules! chk {
-	( $( $ty:tt $nz:tt $max:literal, )+ ) => ($(
+	( $( $ty:tt $nz:tt $nice:tt $max:literal, )+ ) => ($(
 		impl fmt::Debug for RipChecksum<$ty> {
 			#[inline]
 			fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 				write!(
 					f,
-					"{chk:08x} [{sign}{offset}] has {conf}",
+					"{chk:08x} [{sign}{offset}] confidence {conf}",
 					chk=self.chk(),
 					sign=if self.offset.is_negative() { "-" } else { "+" },
 					offset=NiceU16::from(self.offset().unsigned_abs()),
-					conf=self.confidence().nice_inflect("match", "matches"),
+					conf=$nice::from(self.confidence()),
 				)
 			}
 		}
@@ -468,8 +471,8 @@ macro_rules! chk {
 }
 
 chk! {
-	u8  NonZeroU8   99,
-	u16 NonZeroU16 999,
+	u8  NonZeroU8  NiceU8   99,
+	u16 NonZeroU16 NiceU16 999,
 }
 
 
@@ -484,11 +487,11 @@ chk! {
 /// Look for additional checksum matches for a track by offsetting the data
 /// up to `CTDB_WIGGLE_SAMPLES`, negatively.
 fn chk_ctdb_neg(
-	track: Track,
 	ignore: (usize, usize),
-	(start, middle, end): (&[u8], &crc32fast::Hasher, &[u8]),
+	start: &[u8],
+	middle: &crc32fast::Hasher,
+	end: &[u8],
 	checksums: &Arc<Mutex<CtdbTrackChecksums>>,
-	quiet: bool,
 ) -> Vec<RipChecksum<u16>> {
 	let mut out = Vec::new();
 
@@ -510,17 +513,11 @@ fn chk_ctdb_neg(
 			else if let Some(v) = tmp.remove(&crc) {
 				drop(tmp); // Be a good neighbor and drop the borrow ASAP.
 
-				let chk = RipChecksum::<u16>::new(
+				out.push(RipChecksum::<u16>::new(
 					crc,
 					-(shift.wrapping_div(usize::from(BYTES_PER_SAMPLE)) as i16),
 					v.get(),
-				);
-
-				if ! quiet {
-					log!(@debug "CUETools checksum {chk:?} (track {}).", track.number());
-				}
-
-				out.push(chk);
+				));
 			}
 		}
 	}
@@ -538,11 +535,11 @@ fn chk_ctdb_neg(
 /// Look for additional checksum matches for a track by offsetting the data
 /// up to `CTDB_WIGGLE_SAMPLES`.
 fn chk_ctdb_pos(
-	track: Track,
 	ignore: (usize, usize),
-	(start, middle, end): (&[u8], &crc32fast::Hasher, &[u8]),
+	start: &[u8],
+	middle: &crc32fast::Hasher,
+	end: &[u8],
 	checksums: &Arc<Mutex<CtdbTrackChecksums>>,
-	quiet: bool,
 ) -> Vec<RipChecksum<u16>> {
 	let mut out = Vec::new();
 
@@ -565,17 +562,11 @@ fn chk_ctdb_pos(
 			else if let Some(v) = tmp.remove(&crc) {
 				drop(tmp); // Be a good neighbor and drop the borrow ASAP.
 
-				let chk = RipChecksum::<u16>::new(
+				out.push(RipChecksum::<u16>::new(
 					crc,
 					shift.wrapping_div(usize::from(BYTES_PER_SAMPLE)) as i16,
 					v.get(),
-				);
-
-				if ! quiet {
-					log!(@debug "CUETools checksum {chk:?} (track {}).", track.number());
-				}
-
-				out.push(chk);
+				));
 			}
 		}
 	}

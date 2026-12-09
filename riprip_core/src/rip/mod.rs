@@ -938,7 +938,7 @@ impl RipEntry {
 	fn preverify(&mut self, state: &RipState, opts: &RipOptions)
 	-> Result<bool, RipRipError> {
 		if ! state.is_new() {
-			log!(@debug "Checking rip state for track {}.", self.track.number());
+			log!(@debug "Analyzing rip state for track {}.", self.track.number());
 			let (ar, ctdb) = verify_track(self.track, state, false);
 
 			// If verified, update the initial state accordingly.
