@@ -81,6 +81,13 @@ impl AccurateRipVerification {
 		else { NonZeroU8::new(confidence) }
 	}
 
+	/// # Has Confidence?
+	///
+	/// Returns `true` if the combined confidence meets or exceeds the target.
+	pub(crate) const fn has_confidence(&self, confidence: u8) -> bool {
+		confidence <= self.v1.confidence() + self.v2.confidence()
+	}
+
 	/// # Version One.
 	pub(crate) const fn v1(&self) -> RipChecksum<u8> { self.v1 }
 
@@ -232,6 +239,20 @@ impl CtdbVerification {
 			Some(RipChecksum::<u16>::MAX)
 		}
 		else { NonZeroU16::new(confidence) }
+	}
+
+	/// # Has Confidence?
+	///
+	/// Returns `true` if the combined confidence meets or exceeds the target.
+	pub(crate) const fn has_confidence(&self, confidence: u16) -> bool {
+		let mut total = 0_u16;
+		let mut slice = self.set.as_slice();
+		while let [ next, rest @ .. ] = slice {
+			total = total.saturating_add(next.confidence());
+			if confidence <= total { return true; }
+			slice = rest;
+		}
+		false
 	}
 }
 

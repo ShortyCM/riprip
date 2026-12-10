@@ -43,7 +43,6 @@ use std::{
 		PathBuf,
 	},
 };
-use super::verify_track;
 use tempfile::TempDir;
 
 
@@ -241,6 +240,8 @@ impl RepairSession {
 		opts: &RipOptions,
 		killed: KillSwitch,
 		refresh: TrackNumSet,
+		verified_ar: TrackNumSet,
+		verified_ctdb: TrackNumSet,
 	) -> Option<RepairResult> {
 		log!(@debug "Attempting automatic repair.");
 
@@ -250,7 +251,14 @@ impl RepairSession {
 			return None;
 		};
 		let entries = self.entries.as_slice();
-		let audio = Audio::load(toc, opts, frames, killed)?;
+		let audio = Audio::load(
+			toc,
+			opts,
+			frames,
+			verified_ar,
+			verified_ctdb,
+			killed,
+		)?;
 
 		// Look for a match and calculate the repairs.
 		let snapshot = Snapshot::new(
@@ -346,8 +354,12 @@ impl Audio {
 		toc: &Toc,
 		opts: &RipOptions,
 		frames: usize,
+		verified_ar: TrackNumSet,
+		verified_ctdb: TrackNumSet,
 		killed: KillSwitch,
 	) -> Option<Self> {
+		const AR_MARGIN: usize = 5 * (SAMPLES_PER_SECTOR as usize) + 1;
+
 		let mut pcm = Vec::new();
 		if pcm.try_reserve_exact(2 * frames).is_err() {
 			let capacity = 2 * frames;
@@ -365,7 +377,6 @@ impl Audio {
 		let mut boundaries = Vec::with_capacity(toc.audio_len() + 1);
 		let mut overlaps = Vec::new();
 		let trim_end = usize::from(STRIDE.get()) + frames % usize::from(STRIDE.get());
-		let min_conf = opts.confidence();
 
 		for track in toc.audio_tracks() {
 			if killed.killed() { return None; }
@@ -389,16 +400,14 @@ impl Audio {
 				return None;
 			}
 
-			let (ar, ctdb) = verify_track(track, &state, true);
-			let trusted_ar = ar.is_some_and(|v| v.confidence().is_some_and(|v| v.get() >= min_conf));
-			let trusted_ctdb = ctdb.is_some_and(|v| v.confidence().is_some_and(|v| v.get() >= u16::from(min_conf)));
+			let trusted_ar = verified_ar.contains(track.number());
+			let trusted_ctdb = verified_ctdb.contains(track.number());
 			for (at, sample) in samples.iter().enumerate() {
 				pcm.extend_from_slice(sample.as_pair().as_slice());
 
-				let ar_margin = 5 * usize::from(SAMPLES_PER_SECTOR) + 1;
 				let in_ar =
-					(! position.is_first() || at >= ar_margin) &&
-					(! position.is_last() || at + ar_margin < len);
+					(! position.is_first() || at >= AR_MARGIN) &&
+					(! position.is_last() || at + AR_MARGIN < len);
 				let ctdb_left =
 					if position.is_first() { usize::from(STRIDE.get()) * 2 }
 					else { usize::from(STRIDE.get()) };

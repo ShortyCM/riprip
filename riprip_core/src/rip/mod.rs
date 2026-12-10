@@ -413,11 +413,26 @@ impl Ripper<'_> {
 		let toc = self.disc.toc();
 		progress.set_title(Some(Msg::new(("Verifying", AnsiColor::Misc199), "Checking CTDB repair…")));
 
+		// Build up a list of AR/CTDB verifications.
+		let conf = self.opts.confidence();
+		let mut verified_ar = TrackNumSet::new();
+		let mut verified_ctdb = TrackNumSet::new();
+		for e in self.tracks.values() {
+			if e.ar.as_ref().is_some_and(|v| v.has_confidence(conf)) {
+				verified_ar.insert(e.track.number());
+			}
+			if e.ctdb.as_ref().is_some_and(|v| v.has_confidence(u16::from(conf))) {
+				verified_ctdb.insert(e.track.number());
+			}
+		}
+
 		let res = session.check(
 			toc,
 			&self.opts,
 			killed,
 			self.changed,
+			verified_ar,
+			verified_ctdb,
 		);
 		if let Some(res) = res {
 			let passes_left = u32::from(self.opts.passes().saturating_sub(self.passes_run));
