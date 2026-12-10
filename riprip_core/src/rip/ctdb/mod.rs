@@ -600,7 +600,7 @@ fn overlap_changes(
 			matches!(quality.get(frame).copied(), Some(Quality::Erasure)) &&
 			candidates.iter().all(|&(_, x)| x == bytes)
 		{
-			if 2 * frame + 1 < pcm.len() { return None; }
+			if 2 * frame + 1 >= pcm.len() { return None; }
 			if pcm_frame([pcm[2 * frame], pcm[2 * frame + 1]]) != bytes {
 				overlap_changes.push(frame);
 			}
